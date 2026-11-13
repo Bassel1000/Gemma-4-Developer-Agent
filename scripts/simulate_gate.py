@@ -167,6 +167,27 @@ def main():
     ok &= check("no submission_gate_failed.zip written",
                 not list((out_root / "no_gain").glob("submission_gate_failed.zip")))
 
+    # --- scenario 3: an env signature in ONE variant must not exclude the task ---
+    # Guards the unscoreable rule: a patch-caused ModuleNotFoundError in a single
+    # variant must not drop the task from the denominator for every variant.
+    one = base.copy()
+    env_ids = {"fastapi_14266", "requests_6629", "requests_7328"}
+    failed_everywhere = [t for t in sorted(set(one.instance_id))
+                         if t not in env_ids
+                         and bool((one[one.instance_id == t]["resolved"] == 0).all())]
+    target = failed_everywhere[0]
+    victim = one[(one.instance_id == target) & (one.variant == "V5_repair")].index[0]
+    one.loc[victim, "test_output"] = "ModuleNotFoundError: No module named 'zz_not_a_real_module'"
+    ns3, log3, zip3, shown3 = run_scenario("one_variant_env", one, code, out_root / "one_variant_env")
+    env3 = sorted(t for t in set(one.instance_id)
+                  if any(str(r).strip() for r in ns3["matrix"][ns3["matrix"].instance_id == t]["env_reason"]))
+    ok &= check("env signature in a single variant does NOT exclude " + target,
+                target not in env3)
+    ok &= check("the 3 genuinely unscoreable tasks stay excluded",
+                env3 == ["fastapi_14266", "requests_6629", "requests_7328"])
+    ok &= check("that task stays scorable for every variant",
+                bool(ns3["matrix"][ns3["matrix"].instance_id == target]["scorable"].all()))
+
     # --- both archives must satisfy the official submission contract ---------
     _ilu = importlib.util
     _spec = _ilu.spec_from_file_location("validate_submission",
