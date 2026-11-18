@@ -17,11 +17,14 @@
 - Run 6 (champion + four candidates) completed on Kaggle but **failed its promotion gate**: no candidate beat the exact 0.20 champion by the required +3 tasks. The notebook correctly wrote `submission_gate_failed.zip`, not `submission.zip`, so nothing was submitted. See "Run 6 post-mortem" below.
 - **Current best remains Run 1 (0.20)**; its exact zip is recoverable from Kaggle submission `57918661` (verified locally: 9 tools including 3 graph tools, 8192 output / 4096 thinking, 30 calls / 80 turns, no sub-agent, 4,246-char prompt).
 - Standing across all scored runs: 0.20 / 0.17 / 0.15 / 0.18 / 0.12. Four of five configs landed below the Run 1 champion, and the 0.12 is the official sample control, so the custom-prompt line has still produced no net gain.
-- Run 7 executed on Kaggle 2026-11-12 (kernel version 10, status `COMPLETE`) and **failed its promotion gate again**: `V0_champion` 5/13, `V5_repair` **6/13**, `V7_budget` 4/13. No candidate reached the required +3, so the notebook wrote `submission_gate_failed.zip` (2,909 B, the 0.20 champion) and **no `submission.zip`**. Post-mortem below: three of the champion's eight failures are unscoreable in this harness, so +3 was never available on this subset.
-- **No submission was made after Run 7** (lifetime 5, best still **0.20** from submission `57918661`).
-- The paper-track notebook went public automatically, so a **new private notebook** carries the competition forward: [Gemma 4 Developer Agent 2](https://www.kaggle.com/code/basselashraf/gemma-4-developer-agent-2) (`basselashraf/gemma-4-developer-agent-2`, private, verified: unauthenticated GET returns 404 while the old one returns 200). Local metadata: [notebook2/kernel-metadata.json](./notebook2/kernel-metadata.json).
-- Run 8 built and saved as version 2 of the new notebook (not started). It fixes four harness defects found in the Run 7 post-mortem and adds a `V6_repair2` candidate. Offline check: `python scripts/simulate_gate.py` (26 assertions, ALL PASSED).
-- Hackathon paper track is organized in [hackathon-paper/](./hackathon-paper/).
+- Run 7 executed on Kaggle 2026-11-12 (kernel version 10, status `COMPLETE`) and **failed its promotion gate again**: `V0_champion` 5/13, `V5_repair` **6/13**, `V7_budget` 4/13. No candidate reached the required +3, so the notebook wrote `submission_gate_failed.zip` (2,909 B, the 0.20 champion) and **no `submission.zip`**.
+- Run 8/9 executed on Kaggle (`gemma-4-developer-agent-2`, 31 tasks across 4 variants): `V0_champion` **10/31**, `V0_replicate` **10/31**, `V8_repair30` **9/31**, `V9_think8k` **8/31**. Gate failed by design; `submission.zip` preserved `V0_champion`.
+- **Leaderboard submissions with `V0_champion`**:
+  - Run 1 (submission `57918661`, 2026-11-02): **0.20** (~26/129 tasks)
+  - Submission `58343141` (2026-11-14): **0.13** (~17/129 tasks)
+  - Submission `58403895` (2026-11-15): **0.17** (~22/129 tasks)
+  - The mean performance of the exact champion on the hidden set is **0.168** (~17/129 to 26/129 tasks), revealing that 0.20 was the high-variance tail of the baseline.
+- **Standing across all scored runs**: 0.20 / 0.17 / 0.15 / 0.18 / 0.12 / 0.13 / 0.17. Prompt engineering and extended thinking have saturated against the 8-minute per-task wall clock and 31B INT4 latency.
 
 ## Competition snapshot
 
@@ -40,6 +43,8 @@ The required submission is a `submission.zip` with a root `agent.yaml`. The scor
 | 5 | Paired A/B harness, auto-promoted `V0_sample` (official sample) | `gemma-4-31b-it-qat-w4a16-ct` | **0.12** | Auto-selected the sample over APEX by 1 task on 7 tasks; 16k output + graph tools + `code_analyzer` sub-agent. See "Run 5 post-mortem". |
 | 6 | Exact 0.20 champion + `V1_nothink` / `V2_budget` / `V3_nograph` / `V4_combo` | `gemma-4-31b-it-qat-w4a16-ct` | not submitted | Gate failed: champion 5/13, candidates 5/5/4/4. No candidate reached +3 tasks. See "Run 6 post-mortem". |
 | 7 | Exact 0.20 champion + `V5_repair` / `V7_budget` | `gemma-4-31b-it-qat-w4a16-ct` | not submitted (champion held at 0.20) | Gate failed by design: champion **5/13**, `V5_repair` **6/13** (+1), `V7_budget` 4/13. Wrote `submission_gate_failed.zip` = 0.20 champion. See "Run 7 post-mortem". |
+| 8 | Headroom gate + V6_repair2 (sub 58343141) | `gemma-4-31b-it-qat-w4a16-ct` | **0.13** | Gate failed; fallback packaged V0_champion (SHA-256 `67ede5...`). Scored 17/129 tasks on hidden set. |
+| 9 | 31-task paired eval: V0_champ / V0_rep / V8_repair30 / V9_think8k (sub 58403895) | `gemma-4-31b-it-qat-w4a16-ct` | **0.17** | Gate failed (champ 10/31, rep 10/31, V8 9/31, V9 8/31). Fallback packaged V0_champion. Scored 22/129 on hidden set. |
 
 ### Run 4 analysis (0.15 -> 0.18, still below 0.20)
 
@@ -207,6 +212,34 @@ Run order is `V0`, `V6`, `V5`, so the new candidate is measured first. `V7_budge
 2. Monitor `V0_champion` -> `V6_repair2` -> `V5_repair`; expected wall time ~2.5-9.75 h.
 3. Read the gate block and `results/matrix.csv`. `submission.zip` will exist either way: submit it only if the gate block says `PASSED`; otherwise the file reproduces 0.20 and must not be submitted.
 4. If `V6_repair2` fails, use its failed-task output to write rules 11+ for Run 9.
+
+## Run 10 - Clean 6-Tool + 40-Call Decoupled Budget + Lean Prompt (`V10_clean40` vs `V0_champion`)
+
+**Question.** Can stripping the 3 graph tools (eliminating Section 6 prompt injection and schema bloat), decoupling budget to 40 calls / 7 minutes / 120s timeout, and using a lean 2,420-char early-edit prompt (`V10_clean40`) beat the 0.20 champion on an interleaved paired A/B evaluation across ~30 scoreable tasks?
+
+**Context & Calibration.**
+- Submitting `V0_champion` across three separate runs produced **0.20** (Run 1, ~12/58 public LB tasks), **0.13** (Sub 58343141, ~7-8/58 tasks), and **0.17** (Sub 58403895, ~10/58 tasks). The empirical mean of the champion is **~0.168** with a binomial $\sigma \approx 2.9$ tasks on the ~58-task public test split.
+- Prompt checklists (V8) bloated prompt length to 6,248 chars and caused 8-minute timeouts (`rich_3521`). Extended thinking (V9) slowed turn latency to 45-60s.
+- Run 10 pivots from defensive checklists to harness physics optimization: lower turn latency, delayed context compaction, earlier edits, and call budget headroom.
+
+**Variants.**
+
+| Variant | Registry | Budget | Prompt | Lever under test |
+|---|---|---|---|---|
+| `V0_champion` | 9 tools (incumbent) | 30 calls / 8 min / 240s | 4,246 ch | Exact 0.20 reference control |
+| `V10_clean40` | 6 tools (clean) | 40 calls / 7 min / 120s | 2,420 ch | No graph tools + 40 calls / 7 min + lean early-edit prompt |
+
+**Design & Gate.**
+- Interleaved task outer-loop: 13-task base subset first, then shuffled dev tasks.
+- Paired McNemar sign-test and net-win gate: `net_wins >= 3`, `p_value <= 0.10`, `empty_delta <= 0`, `slowdown <= 1.25x`.
+- With only 2 variants, ~30 tasks complete in ~3.5-4.5 hours (well under the 640-minute stop and Kaggle's 12-hour limit).
+- Offline gate simulation: `python scripts/simulate_gate.py` (ALL CHECKS PASSED across pass_promo, no_gain, and env filtering).
+- Pushed to Kaggle: `basselashraf/gemma-4-developer-agent-2` **version 7** (`--no-run`).
+
+### Run 10 next actions
+1. Start Version 7 of `basselashraf/gemma-4-developer-agent-2` on Kaggle (GPU: 4x L4).
+2. Monitor interleaved task progress: `V0_champion` vs `V10_clean40`.
+3. Check final gate block: submit `submission.zip` if gate reports `PASSED`.
 
 ## Methodological Evolution & Empirical Insights
 

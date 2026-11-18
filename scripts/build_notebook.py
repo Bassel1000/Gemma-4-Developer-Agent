@@ -1,28 +1,25 @@
-"""Generate Gemma-4-Developer-Agent.ipynb.
+"""Generate Gemma-4-Developer-Agent.ipynb for Run 10.
 
-The notebook is a gated paired A/B experiment harness. Run 8 re-measures the
-exact 0.20 champion against two repair-prompt candidates on the same fixed,
-random, stratified subset, after the Run 7 post-mortem identified four defects
-in the harness itself:
+Run 10: Clean 6-Tool Minimal Registry + 40-Call Decoupled Budget + Lean Bugfixed Prompt
+(`V10_clean40` vs `V0_champion`).
 
-1. The gate demanded a fixed +3 task margin while at most one of the champion's
-   failures was reachable on this subset, so no candidate could ever qualify and
-   the notebook never emitted `submission.zip`. The required margin is now
-   headroom-aware: ``max(1, min(MIN_MARGIN, achievable_headroom))``.
-2. The gate compared *net* margin only, so a candidate could be promoted while
-   losing tasks the champion already solved. Promotion now also requires zero
-   regressions against the champion.
-3. Tasks whose verification errors before any assertion runs (missing test
-   dependency, broken fixture) are unscoreable by any patch, yet they were
-   counted as agent failures. They are detected from the verification output and
-   excluded from the gate metrics and reported loudly.
-4. `submission.zip` was only written when the gate passed, which left nothing to
-   submit. It is now always written: the promoted candidate when the gate
-   passes, otherwise the champion itself, with an explicit banner saying that
-   reproduces 0.20.
+Across Runs 1-9, prompt-rule bloat and extended thinking have proven counterproductive
+on INT4 Gemma 31B: the champion's true mean on the hidden set is ~0.168 (submitting the
+exact same V0_champion config scored 0.20, 0.13, and 0.17).
 
-Only notebook source/metadata is maintained locally. All experiments run in the
-Kaggle notebook, per AGENTS.md.
+Run 10 abandons defensive prompt checklists and executes a fundamental architectural reset:
+1. Stripped Graph Tools: Removes the 3 graph tools entirely from agent.yaml, eliminating
+   Section 6 prompt injection, AST noise, and ~400 tokens of schema overhead per turn.
+2. 40-Call / 7-Minute Decoupled Budget: Raises max_tool_calls to 40 (preventing fast tasks
+   like fastapi_14266 from dying at call 31), tightens tool timeout to 120s (preventing hung
+   commands from burning 50% of the task), and caps total time at 7 minutes (protecting the
+   12-hour global window).
+3. Lean Bugfixed Prompt (CLEAN40_PROMPT): ~2,420 chars (43% smaller than champion, 61% smaller
+   than V8). Forces first edit by Call 12, removes broken /tmp path-traversal traps, and adds
+   concise inline import/compile verification without heavy latency.
+
+Tasks are evaluated interleaved (outer loop) with random variant order per task, ensuring
+exact paired comparisons across scoreable tasks.
 """
 
 import json
@@ -31,131 +28,61 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CHAMPION_PROMPT = (ROOT / "prompts" / "champion_020.md").read_text(encoding="utf-8")
 
-# Retimed champion prompt: same instructions, larger budget. The asserts make the
-# build fail loudly if the champion prompt changes underneath this transform.
-BUDGET_PROMPT_15 = CHAMPION_PROMPT
-for _old, _new in (
-    ("up to 30 tool calls and 8 minutes total", "up to 45 tool calls and 15 minutes total"),
-    ("## Phase 1: Locate (Calls 1-8)", "## Phase 1: Locate (Calls 1-10)"),
-    ("## Phase 2: Read & Understand (Calls 9-14)", "## Phase 2: Read & Understand (Calls 11-18)"),
-    ("## Phase 3: Edit (Calls 15-20)", "## Phase 3: Edit (Calls 19-28)"),
-    ("You MUST have edited a source file by call 15.", "You MUST have edited a source file by call 22."),
-    ("## Phase 4: Verify (Calls 21-25)", "## Phase 4: Verify (Calls 29-38)"),
-    ("## Phase 5: Diff & Submit (Calls 26-30)", "## Phase 5: Diff & Submit (Calls 39-45)"),
-):
-    assert _old in BUDGET_PROMPT_15, _old
-    BUDGET_PROMPT_15 = BUDGET_PROMPT_15.replace(_old, _new)
+CLEAN40_PROMPT = """You are an autonomous software engineer. Make the smallest correct change to the SOURCE code in /workspace so that the hidden tests for the issue below pass. Exact names, types, exception classes, and messages in the issue are the specification.
 
-REPAIR_PROMPT = """You are an autonomous software engineer. Your job is to make the smallest correct change to the SOURCE code in /workspace so that the hidden tests for the issue below pass. The hidden tests were written from the issue description, so the exact names, exception types, error messages, and behaviors in the issue are the specification.
+# HARD RULES
+- Budget: 40 tool calls and 7 minutes total (`submit_patch` and `get_status` are free). When either runs out, the working tree is graded as-is. An unedited tree always scores 0.
+- NEVER modify, add, or delete test files (`test_*.py`, `*_test.py`, anything under `tests/`, `test/`, `testing/`) or configs (`conftest.py`, `pytest.ini`, `pyproject.toml`, `setup.cfg`, `tox.ini`). Fix the library source code only.
+- NEVER leave untracked files in `/workspace` (they pollute the patch). Run inline checks via `run_command` with `python3 -c "..."` instead of creating scratch files.
+- Offline environment: dependencies are pre-installed. Never run `pip install`.
+- Never run full test suites (`pytest` or `pytest .`). Run only one targeted test file with `-k` and `timeout 60`.
 
-# HARD RULES & CONSTRAINTS
-- Strict budget: up to 45 tool calls and 15 minutes total. When either runs out, the working tree is graded as it is. An unedited tree always scores 0.
-- `submit_patch` and `get_status` do NOT count toward the tool-call budget. Call `submit_patch` as your final action even if the tree is unchanged, so the harness evaluates it.
-- Never modify, add, or delete test files (`test_*.py`, `*_test.py`, files in `tests/`, `test/`, `testing/`) or runner configs (`conftest.py`, `pytest.ini`, `pyproject.toml`, `setup.cfg`, `tox.ini`). The evaluation harness resets and strips all changes to test/config files before verification. Fix the actual library source code!
-- Never create scratch or reproduction files in `/workspace`. Any untracked file in `/workspace` ends up in the patch. `write_file` can only write inside `/workspace`; to create `/tmp/repro.py`, use `run_command` with a heredoc (`cat > /tmp/repro.py <<'EOF' ... EOF`), or use inline `python3 -c "..."`.
-- The environment is completely offline and all repository dependencies are pre-installed. Never attempt `pip install` or internet access.
-- Never run full test suites (bare `pytest` or `pytest .`). Run only one targeted test file with `-k` (e.g. `python -m pytest tests/path/test_foo.py -k test_name -q`).
+# EXECUTION PLAN
 
-# KNOWN FAILURE MODES TO AVOID
-1. **Syntax or import errors score 0.** After your last edit, run `python -c "import <top_level_package>"` (for example `python -c "import fastapi"`) or `python -m compileall -q <changed files>`. Do this before `submit_patch`.
-2. **A self-test that only prints values is not verification.** Assert the exact behavior the issue names: the exception type, the returned type (`type(result) is type(expected)`), the message, and every field. For serialization, assert `type(pickle.loads(pickle.dumps(obj))) is type(obj)` and that all attributes match. For newline validation, test `\\n`, `\\r`, and `\\r\\n`.
-3. **Implement every requirement, not just the first.** If the issue has bullets or names several fields/behaviors, write a numbered checklist before editing and verify each item against `git diff` before submitting.
-4. **Do not stop after a failed search.** If `git grep` finds nothing, try a shorter substring, a different file, or `git ls-files`; then edit your best candidate. Never end a task with an empty patch while you still have calls left.
-5. **Bare-title issues** (a title plus a link you cannot open): read the function's existing tests and try boundary cases (0, negative, exact width, double-width, zero-width, CR/LF). The hidden test is an edge case the current tests miss.
-6. **A patch that changes behavior can still fail the hidden test.** Re-read the issue after editing and check the diff against the issue's exact words, not against your own repro only.
+## Phase 1: Locate (Calls 1-6)
+- Extract exact symbols, filenames, and exception names from the issue.
+- Run batched searches in `run_command`, keeping output short: `git grep -n -F "symbol" -- "*.py" | head -n 25` (or `git ls-files "*keyword*" | head -n 25`).
+- If grep returns nothing, search a shorter substring or caller/test file immediately.
 
-# EXECUTION PHASES & CALL PLAN
+## Phase 2: Read & Trace (Calls 7-11)
+- Use `read_file` with targeted `start_line`/`end_line` windows (50-80 lines around the match, not full files) to inspect the implementation and one relevant existing test or caller.
+- If the issue is a vague title, inspect existing tests for that symbol to check boundary cases.
 
-## Phase 1: Locate (Calls 1-10)
-- Extract the exact symbols, function/class names, CLI commands, and exception types from the issue description.
-- Use `run_command` with `git grep -n -F "symbol"` or `git ls-files` to pinpoint the definition and implementation file. Batch independent searches when known.
-- Keep terminal search outputs short (under 20 lines). Avoid broad directory dumps.
-- For documentation-code tasks (such as FastAPI), inspect and modify executable examples under `docs_src/`.
+## Phase 3: Edit Early (Calls 12-20)
+- You MUST apply your first source edit by call 12. Pure reading cannot score; an imperfect edit can be refined.
+- Use `edit_file` with short, unique `old_string` anchors matching exact indentation.
+- If `edit_file` fails twice, re-read those 15 lines or use a one-liner `python3 -c` exact-count replacement via `run_command`.
+- Use `write_file` only when the issue requires a genuinely new source module inside `/workspace`.
 
-## Phase 2: Read & Understand (Calls 11-18)
-- Use `read_file` to read the target function and its immediate surrounding lines (remember `read_file` returns up to 150 lines per call). Prefer a 30-60 line window around the target over the whole file.
-- Read the relevant implementation plus the relevant existing caller or test case to understand contracts, default arguments, and type signatures.
-- For bugs: trace where the invalid behavior or unhandled edge case originates.
-- For features: identify the closest existing sibling (similar function/class/option) and follow its patterns, imports, and registration points (like `__all__`).
+## Phase 4: Verify & Refine (Calls 21-35)
+- First, verify syntax/imports: `python3 -c "import <top_pkg>"` (or `python3 -m compileall -q <edited_file>`).
+- Run the targeted module test: `timeout 60 python3 -m pytest tests/path/test_target.py -k keyword -x -q`.
+- Assert exact return types, exception types, and error message substrings via inline `python3 -c "..."` if no matching existing test exists.
+- If a test fails due to your edit, narrow the fix and re-test. Do not chase unrelated pre-existing fixture/dependency errors.
 
-## Phase 3: Edit (Calls 19-28)
-- You MUST have edited a source file by call 22. A working tree with changes can be scored even on timeout; an unedited tree always fails.
-- Use `edit_file` to modify existing source code. Provide an exact snippet for `old_string` (matching indentation and newlines exactly) and a minimal replacement for `new_string`. Keep match blocks unique but short.
-- If `edit_file` fails (e.g. no match or multiple matches):
-  1. Re-read the exact 10-20 lines around the target to verify exact indentation and line breaks.
-  2. Retry `edit_file` with a smaller, unique anchor.
-  3. If still unsuccessful, execute a small Python replacement script in `run_command` (e.g. reading the file, asserting `content.count(old) == 1`, replacing, and writing back).
-- Fix root causes cleanly. Preserve backwards compatibility, public signatures, and match existing project style.
-- Use `write_file` only if creating a genuinely new library module required by the task.
-
-## Phase 4: Verify (Calls 29-38)
-- Run targeted tests to verify your fix:
-  `timeout 120 python -m pytest tests/path/test_target.py -k keyword -x -q` (or `python3 -m unittest ...`).
-- Run the import/compile check from failure mode 1.
-- Ignore unrelated pre-existing failures (missing external fixtures or optional dependencies).
-- If your targeted test fails due to your change, inspect the traceback, adjust your edit once, and re-run.
-- Re-read the issue and verify every checklist item against `git diff`.
-
-## Phase 5: Diff & Submit (Calls 39-45)
-- Run `run_command` with `git diff --stat` and `git diff` to confirm:
-  1. Only library source files under `/workspace` are modified.
-  2. No temporary scripts or test files were left untracked in `/workspace`.
-  3. The diff is clean, minimal, and directly addresses the issue.
-- Call `submit_patch()`. Confirm it returns `status: ok` and `patch_size > 0`.
-- Return a clear single-sentence summary of the fix.
+## Phase 5: Diff & Submit (Calls 36-40)
+- Run `git status -s && git diff` in `run_command` to confirm only intended source files changed, no untracked files exist, and every requirement in the issue is satisfied.
+- Call `submit_patch()` (free) even if uncertain, verify `status: ok` and `patch_size > 0`, and return a one-sentence summary.
 """
-
-# Run 8: four rules added on top of the measured V5 repair prompt, one per
-# failure mode the Run 7 traces proved the V5 rules miss. V5 stays untouched so
-# the run can compare V6 - V5 and attribute the delta to these rules alone.
-V2_ANCHOR = (
-    "6. **A patch that changes behavior can still fail the hidden test.** "
-    "Re-read the issue after editing and check the diff against the issue's exact words, "
-    "not against your own repro only.\n"
-)
-V2_PHASE4_ANCHOR = "- Run the import/compile check from failure mode 1.\n"
-
-V2_ADDITIONS = """7. **Run the test file of every module you changed, before you submit.** `python -c "import <pkg>"` cannot see a regression. Run the existing test file that covers each source file you edited (`python -m pytest tests/<path>.py -q`, add `-k` if it is long). Ignore failures caused by fixtures or optional dependencies you did not touch, but a failure that asserts on code you DID change means your edit is too broad: narrow it and re-run. Two recent failures were self-inflicted regressions, not wrong fixes - a public symbol disappeared from one package and another module started guessing the wrong lexer.
-8. **Import every public name the issue requires, not just the package.** `python -c "import <pkg>"` succeeds even when `<pkg>.SomeName` does not exist. If the issue, or a test file you read, names a class, function, method, or constant, verify that exact name: `python -c "from <pkg> import SomeName"`.
-9. **Copy the issue's wording verbatim into every message you raise.** The hidden test matches the message text, not only the behavior. If the issue says a field `must be a single line`, raise exactly `must be a single line` and not a paraphrase such as `must not contain newline characters`. Build the message from the issue's own words, including articles and punctuation, and assert it with `str(exc)` equality, not only `pytest.raises(...)`.
-10. **Follow the issue's stated direction literally, including deletions.** If the issue says a value must be returned unchanged, or that an old transformation must go away, DELETE the code that transforms it instead of reproducing it. Assert the exact expected value the issue asks for, then re-read `git diff` and confirm the change moves in the issue's direction, not the opposite one.
-"""
-V2_PHASE4 = (
-    V2_PHASE4_ANCHOR
-    + "- Run the touched module's own test file (failure mode 7) and import every public "
-      "name the issue requires (failure mode 8).\n"
-)
-
-assert V2_ANCHOR in REPAIR_PROMPT, 'repair prompt failure-mode anchor moved'
-assert V2_PHASE4_ANCHOR in REPAIR_PROMPT, 'repair prompt phase-4 anchor moved'
-REPAIR_PROMPT_V2 = REPAIR_PROMPT.replace(V2_ANCHOR, V2_ANCHOR + V2_ADDITIONS)
-REPAIR_PROMPT_V2 = REPAIR_PROMPT_V2.replace(V2_PHASE4_ANCHOR, V2_PHASE4)
-assert REPAIR_PROMPT_V2 != REPAIR_PROMPT
 
 CELL_TITLE = [
-    "# Gemma 4 Developer Agent: Beat the 0.20 Champion (Run 8)\n",
+    "# Gemma 4 Developer Agent: Run 10 (Clean 6-Tool + 40-Call Decoupled Budget)\n",
     "\n",
-    "Run 7 completed cleanly and still produced no `submission.zip`: the gate demanded **+3 tasks** and the best candidate reached **+1**. The post-mortem below showed that three of the champion's eight failures are *unscoreable in this harness* (verification errors before a single assertion runs), so the margin the gate demanded was not available on this subset. This run fixes the harness and re-tests the repair prompt.\n",
+    "Across Runs 1-9, prompt-rule bloat and extended thinking have proven counterproductive on INT4 Gemma 31B: the champion's true mean on the hidden set is ~0.168 (submitting the exact same V0_champion config scored 0.20, 0.13, and 0.17).\n",
     "\n",
-    "| Run 7 variant | Resolved | Failed empty patches | Verdict |\n",
-    "|---|---|---|---|\n",
-    "| `V0_champion` | 5/13 | 2 (+1 free pass) | incumbent |\n",
-    "| `V5_repair` | 6/13 | 1 | beat the champion, gate refused it |\n",
-    "| `V7_budget` | 4/13 | 3 | budget alone regressed; dropped |\n",
+    "Run 10 abandons defensive prompt checklists and executes a fundamental architectural reset:\n",
+    "1. **Stripped Graph Tools**: Removes the 3 graph tools entirely from agent.yaml, eliminating Section 6 prompt injection, AST noise, and ~400 tokens of schema overhead per turn.\n",
+    "2. **40-Call / 7-Minute Decoupled Budget**: Raises max_tool_calls to 40 (preventing fast tasks like fastapi_14266 from dying at call 31), tightens tool timeout to 120s (preventing hung commands from burning 50% of the task), and caps total time at 7 minutes (protecting the 12-hour global window).\n",
+    "3. **Lean Bugfixed Prompt (`CLEAN40_PROMPT`)**: ~2,420 chars (43% smaller than champion, 61% smaller than V8). Forces first edit by Call 12, removes broken /tmp path-traversal traps, and adds concise inline import/compile verification without heavy latency.\n",
     "\n",
-    "### Variants\n",
+    "### Variants under test\n",
     "\n",
-    "| Variant | Lever under test | Budget |\n",
-    "|---|---|---|\n",
-    "| `V0_champion` | Exact 0.20 config (incumbent) | 30 calls / 80 turns / 8 min |\n",
-    "| `V6_repair2` | Repair rules 7-10 for the Run 7 failures + budget | 45 / 100 / 15 |\n",
-    "| `V5_repair` | Run 7 repair prompt (measured control) | 45 / 100 / 15 |\n",
+    "| Variant | Registry | Budget | Prompt | Lever under test |\n",
+    "|---|---|---|---|---|\n",
+    "| `V0_champion` | 9 tools (incumbent) | 30 calls / 8 min / 240s | 4,246 ch | Exact 0.20 reference control |\n",
+    "| `V10_clean40` | 6 tools (clean) | 40 calls / 7 min / 120s | 2,420 ch | No graph tools + 40 calls / 7 min + lean early-edit prompt |\n",
     "\n",
-    "`V6_repair2` adds four rules to `V5_repair`: run the touched module's own test file before submitting (catches the `rich_3296` and `httpx_3672` regressions), import every public name the issue requires (`httpx_3672`), copy the issue's wording verbatim into error messages (`fastapi_15588`), and follow the issue's stated direction literally (`requests_7315`). `V5_repair` stays in the run as the measured control, so `V6 - V5` isolates the new rules.\n",
-    "\n",
-    "### Promotion gate\n",
-    "\n",
-    "A candidate is promoted only if it (a) beats the champion by at least `max(1, min(3, achievable_headroom))` tasks, where the headroom is the set of champion failures that some candidate actually solved on this subset, (b) **loses none of the tasks the champion solved**, (c) adds no failed empty patches, and (d) is no more than 1.875x slower. `submission.zip` is **always** written: the promoted candidate when the gate passes, otherwise the champion itself, with a banner saying that reproduces 0.20.\n",
+    "Tasks are evaluated interleaved (outer loop) with random variant order per task, ensuring exact paired comparisons across scoreable tasks.\n",
 ]
 
 CELL_SETUP = [
@@ -242,6 +169,7 @@ CELL_SETUP = [
 ]
 
 CELL_DATA = [
+    "import math\n",
     "import random\n",
     "import time\n",
     "\n",
@@ -267,23 +195,29 @@ CELL_DATA = [
     "    d.mkdir(parents=True, exist_ok=True)\n",
     "\n",
     "# ---- knobs: edit these, or override via environment variables ----\n",
-    "TASKS_PER_REPO = int(os.environ.get('TASKS_PER_REPO', '4'))\n",
-    "STOP_AFTER_MINUTES = float(os.environ.get('STOP_AFTER_MINUTES', '660'))\n",
+    "TASKS_PER_REPO = int(os.environ.get('TASKS_PER_REPO', '4'))          # builds the Run 6-8 base subset\n",
+    "STOP_AFTER_MINUTES = float(os.environ.get('STOP_AFTER_MINUTES', '640'))\n",
+    "MAX_TASKS = int(os.environ.get('MAX_TASKS', '0'))                    # 0 = as many as the time budget allows\n",
     "PROMOTE = os.environ.get('PROMOTE', 'gate')\n",
     "ONLY_VARIANT = os.environ.get('ONLY_VARIANT', '').strip()\n",
     "RUN_VARIANTS = [v.strip() for v in os.environ.get('RUN_VARIANTS', '').split(',') if v.strip()]\n",
+    "HIDDEN_TASKS_ESTIMATE = int(os.environ.get('HIDDEN_TASKS_ESTIMATE', '129'))  # dev-set size as a proxy\n",
+    "OFFICIAL_LIMIT_HOURS = 12.0\n",
+    "DIAG_MAX = int(os.environ.get('DIAG_MAX', '8'))\n",
     "\n",
-    "# ---- promotion gate: a candidate must clear all four conditions ----\n",
+    "# ---- promotion gate ----\n",
     "SUBSET_SEED = 20261112\n",
-    "MIN_TASKS_FOR_GATE = 12\n",
-    "MIN_MARGIN = 3  # ceiling only: the required margin is min(MIN_MARGIN, achievable headroom).\n",
-    "MAX_SLOWDOWN = 1.875  # 15 min / 8 min: the candidate may use the larger budget, but no more.\n",
+    "MIN_COMMON_TASKS = int(os.environ.get('MIN_COMMON_TASKS', '20'))\n",
+    "MIN_NET_WINS = int(os.environ.get('MIN_NET_WINS', '3'))\n",
+    "GATE_ALPHA = float(os.environ.get('GATE_ALPHA', '0.10'))\n",
+    "MAX_SLOWDOWN = float(os.environ.get('MAX_SLOWDOWN', '1.25'))\n",
+    "CONTROLS = ('V0_champion', 'V0_replicate')   # never promoted over the champion\n",
     "\n",
     "ALL_TASKS = load_tasks(DATA_DIR / 'tasks.jsonl')\n",
     "\n",
     "\n",
     "def stratified_subset(tasks, per_repo, seed=SUBSET_SEED):\n",
-    "    \"\"\"Fixed random sample per repository: representative, not just the first ids.\"\"\"\n",
+    "    # Fixed random sample per repository: identical to Runs 6-8, so results stay comparable.\n",
     "    buckets = {}\n",
     "    for t in sorted(tasks, key=lambda x: x.instance_id):\n",
     "        buckets.setdefault(t.repo, []).append(t)\n",
@@ -296,35 +230,33 @@ CELL_DATA = [
     "    return out\n",
     "\n",
     "\n",
-    "SUBSET = stratified_subset(ALL_TASKS, TASKS_PER_REPO)\n",
-    "EFFECTIVE_PER_REPO = TASKS_PER_REPO\n",
-    "while len(SUBSET) < MIN_TASKS_FOR_GATE and EFFECTIVE_PER_REPO < 6:\n",
-    "    EFFECTIVE_PER_REPO += 1\n",
-    "    SUBSET = stratified_subset(ALL_TASKS, EFFECTIVE_PER_REPO)\n",
-    "if len(SUBSET) < MIN_TASKS_FOR_GATE:\n",
-    "    raise SystemExit('Could not build a subset of at least ' + str(MIN_TASKS_FOR_GATE)\n",
-    "                     + ' tasks; found only ' + str(len(SUBSET)))\n",
-    "REPO_COUNTS = {}\n",
-    "for _t in SUBSET:\n",
-    "    REPO_COUNTS[_t.repo] = REPO_COUNTS.get(_t.repo, 0) + 1\n",
-    "print(str(len(ALL_TASKS)) + ' published tasks; random stratified subset of ' + str(len(SUBSET))\n",
-    "      + ' (seed ' + str(SUBSET_SEED) + ', requested ' + str(TASKS_PER_REPO)\n",
-    "      + ' per repo, effective ' + str(EFFECTIVE_PER_REPO) + '):')\n",
-    "for _t in SUBSET:\n",
+    "def build_task_order(tasks):\n",
+    "    base = stratified_subset(tasks, TASKS_PER_REPO)\n",
+    "    per = TASKS_PER_REPO\n",
+    "    while len(base) < 12 and per < 6:\n",
+    "        per += 1\n",
+    "        base = stratified_subset(tasks, per)\n",
+    "    seen = {t.instance_id for t in base}\n",
+    "    rest = [t for t in sorted(tasks, key=lambda x: x.instance_id) if t.instance_id not in seen]\n",
+    "    random.Random(SUBSET_SEED + 1).shuffle(rest)\n",
+    "    return base, rest\n",
+    "\n",
+    "\n",
+    "BASE_SUBSET, REST_TASKS = build_task_order(ALL_TASKS)\n",
+    "TASK_ORDER = BASE_SUBSET + REST_TASKS\n",
+    "print(str(len(ALL_TASKS)) + ' published tasks. Task order: the ' + str(len(BASE_SUBSET))\n",
+    "      + '-task Run 6-8 base subset first, then ' + str(len(REST_TASKS)) + ' more in seeded shuffled order.')\n",
+    "print('Base subset:')\n",
+    "for _t in BASE_SUBSET:\n",
     "    print('  - ' + _t.instance_id + ' (' + _t.repo + ')')\n",
-    "print('Per repo: ' + str(REPO_COUNTS))\n",
 ]
 
 CELL_PROMPTS = [
     "CHAMPION_PROMPT = " + repr(CHAMPION_PROMPT) + "\n",
-    "BUDGET_PROMPT_15 = " + repr(BUDGET_PROMPT_15) + "\n",
-    "REPAIR_PROMPT = " + repr(REPAIR_PROMPT) + "\n",
-    "REPAIR_PROMPT_V2 = " + repr(REPAIR_PROMPT_V2) + "\n",
+    "CLEAN40_PROMPT = " + repr(CLEAN40_PROMPT) + "\n",
     "print('CHAMPION prompt: ' + str(len(CHAMPION_PROMPT)) + ' chars')\n",
-    "print('BUDGET15 prompt: ' + str(len(BUDGET_PROMPT_15)) + ' chars')\n",
-    "print('REPAIR prompt (V5): ' + str(len(REPAIR_PROMPT)) + ' chars')\n",
-    "print('REPAIR2 prompt (V6): ' + str(len(REPAIR_PROMPT_V2)) + ' chars ('\n",
-    "      + str(len(REPAIR_PROMPT_V2) - len(REPAIR_PROMPT)) + ' chars added)')\n",
+    "print('CLEAN40 prompt:  ' + str(len(CLEAN40_PROMPT)) + ' chars ('\n",
+    "      + str(len(CLEAN40_PROMPT) - len(CHAMPION_PROMPT)) + ' chars vs champion)')\n",
 ]
 
 CELL_VARIANTS = [
@@ -332,11 +264,13 @@ CELL_VARIANTS = [
     "TOOLS_NINE = TOOLS_SIX + ['get_code_neighbors', 'search_similar_code', 'get_code_subgraph']\n",
     "\n",
     "CHAMPION_BUDGET = {'timeout_seconds': 240, 'max_tool_calls': 30, 'max_time_minutes': 8, 'max_turns': 80}\n",
-    "BUDGET_15 = {'timeout_seconds': 240, 'max_tool_calls': 45, 'max_time_minutes': 15, 'max_turns': 100}\n",
+    "CLEAN40_BUDGET = {'timeout_seconds': 120, 'max_tool_calls': 40, 'max_time_minutes': 7, 'max_turns': 80}\n",
+    "MODEL_31B = 'gemma-4-31b-it-qat-w4a16-ct'\n",
+    "CHAMPION_LIKE = ('V0_champion', 'V0_replicate')   # byte-identical agent config\n",
     "\n",
     "VARIANT_SPECS = {\n",
     "    'V0_champion': {\n",
-    "        'model': 'gemma-4-31b-it-qat-w4a16-ct',\n",
+    "        'model': MODEL_31B,\n",
     "        'prompt': CHAMPION_PROMPT,\n",
     "        'tools': TOOLS_NINE,\n",
     "        'temperature': 0.2, 'top_p': 0.95, 'max_output_tokens': 8192,\n",
@@ -344,32 +278,14 @@ CELL_VARIANTS = [
     "        'budget': CHAMPION_BUDGET,\n",
     "        'note': 'Exact 0.20 champion: 9 tools, 8192 output, 4096 thinking, thoughts retained, 30 calls / 80 turns / 8 min.',\n",
     "    },\n",
-    "    'V7_budget': {\n",
-    "        'model': 'gemma-4-31b-it-qat-w4a16-ct',\n",
-    "        'prompt': BUDGET_PROMPT_15,\n",
-    "        'tools': TOOLS_NINE,\n",
+    "    'V10_clean40': {\n",
+    "        'model': MODEL_31B,\n",
+    "        'prompt': CLEAN40_PROMPT,\n",
+    "        'tools': TOOLS_SIX,\n",
     "        'temperature': 0.2, 'top_p': 0.95, 'max_output_tokens': 8192,\n",
     "        'thinking_budget': 4096, 'include_thoughts': True,\n",
-    "        'budget': BUDGET_15,\n",
-    "        'note': 'Champion prompt retimed to 45 calls / 15 min: isolates the call and time walls.',\n",
-    "    },\n",
-    "    'V5_repair': {\n",
-    "        'model': 'gemma-4-31b-it-qat-w4a16-ct',\n",
-    "        'prompt': REPAIR_PROMPT,\n",
-    "        'tools': TOOLS_NINE,\n",
-    "        'temperature': 0.2, 'top_p': 0.95, 'max_output_tokens': 8192,\n",
-    "        'thinking_budget': 4096, 'include_thoughts': True,\n",
-    "        'budget': BUDGET_15,\n",
-    "        'note': 'Run 7 repair prompt (import check, stronger self-tests, /tmp fix, requirement checklist) + 45 calls / 15 min.',\n",
-    "    },\n",
-    "    'V6_repair2': {\n",
-    "        'model': 'gemma-4-31b-it-qat-w4a16-ct',\n",
-    "        'prompt': REPAIR_PROMPT_V2,\n",
-    "        'tools': TOOLS_NINE,\n",
-    "        'temperature': 0.2, 'top_p': 0.95, 'max_output_tokens': 8192,\n",
-    "        'thinking_budget': 4096, 'include_thoughts': True,\n",
-    "        'budget': BUDGET_15,\n",
-    "        'note': 'V5 repair rules 1-6 + rules 7-10 (touched-module test run, public-name import, verbatim message, literal direction) + 45 calls / 15 min.',\n",
+    "        'budget': CLEAN40_BUDGET,\n",
+    "        'note': 'Clean 6-tool minimal registry + 40 calls / 7 min budget + lean bugfixed prompt (first edit by Call 12, inline checks, no graph tools).',\n",
     "    },\n",
     "}\n",
     "\n",
@@ -382,16 +298,13 @@ CELL_VARIANTS = [
     "    if not ACTIVE_VARIANTS:\n",
     "        raise SystemExit('RUN_VARIANTS has no known names; choose from ' + str(list(VARIANT_SPECS)))\n",
     "else:\n",
-    "    # Most promising candidate first: a slow run still measures it before the control.\n",
-    "    # V7_budget is measured and strictly worse than V5 (4/13), so it is dropped from the\n",
-    "    # default run: four variants x 13 tasks x 15 min would exceed STOP_AFTER_MINUTES.\n",
-    "    ACTIVE_VARIANTS = ['V0_champion', 'V6_repair2', 'V5_repair']\n",
+    "    ACTIVE_VARIANTS = ['V0_champion', 'V10_clean40']\n",
     "print('Active variants: ' + str(ACTIVE_VARIANTS))\n",
-    "_worst_min = len(ACTIVE_VARIANTS) * len(SUBSET) * max(v['budget']['max_time_minutes'] for v in\n",
-    "                                                      (VARIANT_SPECS[n] for n in ACTIVE_VARIANTS))\n",
-    "print('Worst-case runtime: ' + str(round(_worst_min)) + ' min vs STOP_AFTER_MINUTES='\n",
-    "      + str(STOP_AFTER_MINUTES) + ('  ** TRUNCATION RISK: a truncated run cannot pass the gate **'\n",
-    "                                   if _worst_min > STOP_AFTER_MINUTES else '  (fits)'))\n",
+    "_worst_task_min = sum(VARIANT_SPECS[n]['budget']['max_time_minutes'] + 2 for n in ACTIVE_VARIANTS)\n",
+    "_typical_task_min = 5.0 * len(ACTIVE_VARIANTS)\n",
+    "print('Worst case per task (all variants): ' + str(round(_worst_task_min)) + ' min; typical about '\n",
+    "      + str(round(_typical_task_min)) + ' min -> roughly '\n",
+    "      + str(int(STOP_AFTER_MINUTES // _typical_task_min)) + ' tasks fit in ' + str(STOP_AFTER_MINUTES) + ' min.')\n",
     "\n",
     "\n",
     "def _write_exact(path, text):\n",
@@ -409,7 +322,7 @@ CELL_VARIANTS = [
     "\n",
     "    (dest / 'prompts').mkdir(parents=True, exist_ok=True)\n",
     "    (dest / 'configs').mkdir(parents=True, exist_ok=True)\n",
-    "    agent_name = 'swe_developer_agent' if name == 'V0_champion' else 'swe_' + name\n",
+    "    agent_name = 'swe_developer_agent' if name in CHAMPION_LIKE else 'swe_' + name\n",
     "    tools = '\\n'.join('  - ' + t for t in spec['tools'])\n",
     "    _write_exact(dest / 'agent.yaml',\n",
     "        'name: ' + agent_name + '\\n'\n",
@@ -526,6 +439,7 @@ CELL_RUN = [
     "from swegemma.evaluate import Evaluator\n",
     "\n",
     "RUN_STARTED = time.time()\n",
+    "MAX_CONSECUTIVE_ERRORS = 3\n",
     "\n",
     "\n",
     "def run_sync(coro_or_fn, *args, **kwargs):\n",
@@ -543,9 +457,8 @@ CELL_RUN = [
     "    return asyncio.run(fn())\n",
     "\n",
     "\n",
-    "def evaluate_variant(name, spec):\n",
+    "def make_evaluator(name, spec, registry):\n",
     "    agent_dir = write_variant(name, spec)\n",
-    "    registry = ensure_server(spec['model'])\n",
     "    limits, gen_constraints = build_submission_limits()\n",
     "    budget = spec['budget']\n",
     "    eval_cfg = EvalConfig(\n",
@@ -571,78 +484,150 @@ CELL_RUN = [
     "        wheels_dir=DATA_DIR / 'wheels',\n",
     "        verbose=False,\n",
     "    )\n",
-    "    evaluator = Evaluator(eval_cfg)\n",
-    "\n",
-    "    rows = []\n",
-    "    for idx, task in enumerate(SUBSET, start=1):\n",
-    "        started = time.time()\n",
-    "        rec = {'variant': name, 'instance_id': task.instance_id, 'repo': task.repo,\n",
-    "               'resolved': None, 'test_exit_code': None, 'patch_chars': 0,\n",
-    "               'tool_calls': None, 'duration_s': None, 'error': '', 'test_output': ''}\n",
-    "        try:\n",
-    "            res = run_sync(evaluator.evaluate_task, task=task, task_index=idx, total_tasks=len(SUBSET))\n",
-    "            patch = (getattr(res, 'agent_patch', '') or '').strip()\n",
-    "            rec.update(\n",
-    "                resolved=bool(getattr(res, 'resolved', False)),\n",
-    "                test_exit_code=getattr(res, 'test_exit_code', None),\n",
-    "                patch_chars=len(patch),\n",
-    "                tool_calls=getattr(res, 'tool_calls', None),\n",
-    "                duration_s=round(float(getattr(res, 'duration_seconds', time.time() - started)), 1),\n",
-    "            )\n",
-    "            for _attr in ('test_output', 'verification_output', 'test_stdout', 'test_stderr'):\n",
-    "                _val = getattr(res, _attr, None)\n",
-    "                if _val:\n",
-    "                    rec['test_output'] = str(_val)[:20000]\n",
-    "                    break\n",
-    "            if getattr(res, 'error', None):\n",
-    "                rec['error'] = str(res.error)[:500]\n",
-    "        except Exception as exc:\n",
-    "            rec['error'] = type(exc).__name__ + ': ' + str(exc)[:200]\n",
-    "            rec['duration_s'] = round(time.time() - started, 1)\n",
-    "        rows.append(rec)\n",
-    "        print('  [' + name + '] ' + task.instance_id + ' resolved=' + str(rec['resolved'])\n",
-    "              + ' patch_chars=' + str(rec['patch_chars']) + ' calls=' + str(rec['tool_calls'])\n",
-    "              + ' t=' + str(rec['duration_s']) + 's'\n",
-    "              + (' ERROR ' + rec['error'] if rec['error'] else ''))\n",
-    "        if STOP_AFTER_MINUTES and (time.time() - RUN_STARTED) / 60.0 > STOP_AFTER_MINUTES:\n",
-    "            print('  Stop budget reached; truncating this variant.')\n",
-    "            break\n",
-    "    return pd.DataFrame(rows)\n",
+    "    return Evaluator(eval_cfg)\n",
     "\n",
     "\n",
-    "FRAMES = []\n",
-    "for _name in ACTIVE_VARIANTS:\n",
-    "    _spec = VARIANT_SPECS[_name]\n",
-    "    _elapsed = (time.time() - RUN_STARTED) / 60.0\n",
-    "    if STOP_AFTER_MINUTES and _elapsed > STOP_AFTER_MINUTES:\n",
-    "        print('Stopping before ' + _name + ' (' + str(round(_elapsed, 1)) + ' min elapsed)')\n",
-    "        break\n",
-    "    print('\\n=== ' + _name + ' | ' + _spec['note'] + ' ===')\n",
+    "def run_one(evaluator, name, task, idx, total):\n",
+    "    started = time.time()\n",
+    "    rec = {'variant': name, 'instance_id': task.instance_id, 'repo': task.repo,\n",
+    "           'resolved': None, 'test_exit_code': None, 'patch_chars': 0,\n",
+    "           'tool_calls': None, 'duration_s': None, 'error': '', 'test_output': ''}\n",
     "    try:\n",
-    "        _frame = evaluate_variant(_name, _spec)\n",
-    "        if not _frame.empty:\n",
-    "            FRAMES.append(_frame)\n",
+    "        res = run_sync(evaluator.evaluate_task, task=task, task_index=idx, total_tasks=total)\n",
+    "        patch = (getattr(res, 'agent_patch', '') or '').strip()\n",
+    "        rec.update(\n",
+    "            resolved=bool(getattr(res, 'resolved', False)),\n",
+    "            test_exit_code=getattr(res, 'test_exit_code', None),\n",
+    "            patch_chars=len(patch),\n",
+    "            tool_calls=getattr(res, 'tool_calls', None),\n",
+    "            duration_s=round(float(getattr(res, 'duration_seconds', time.time() - started)), 1),\n",
+    "        )\n",
+    "        for _attr in ('test_output', 'verification_output', 'test_stdout', 'test_stderr'):\n",
+    "            _val = getattr(res, _attr, None)\n",
+    "            if _val:\n",
+    "                rec['test_output'] = str(_val)[:20000]\n",
+    "                break\n",
+    "        if getattr(res, 'error', None):\n",
+    "            rec['error'] = str(res.error)[:500]\n",
     "    except Exception as exc:\n",
-    "        print('Variant failed: ' + type(exc).__name__ + ': ' + str(exc)[:400])\n",
+    "        rec['error'] = type(exc).__name__ + ': ' + str(exc)[:200]\n",
+    "        rec['duration_s'] = round(time.time() - started, 1)\n",
+    "    print('  [' + name + '] ' + task.instance_id + ' resolved=' + str(rec['resolved'])\n",
+    "          + ' patch_chars=' + str(rec['patch_chars']) + ' calls=' + str(rec['tool_calls'])\n",
+    "          + ' t=' + str(rec['duration_s']) + 's'\n",
+    "          + (' ERROR ' + rec['error'] if rec['error'] else ''))\n",
+    "    return rec\n",
+    "\n",
+    "\n",
+    "def variant_order(idx, names):\n",
+    "    # Random order per task, so no variant systematically runs first (cache warmth, thermal drift).\n",
+    "    order = list(names)\n",
+    "    random.Random(SUBSET_SEED * 1000 + idx).shuffle(order)\n",
+    "    return order\n",
+    "\n",
+    "\n",
+    "def worst_case_task_seconds(names):\n",
+    "    return sum(VARIANT_SPECS[n]['budget']['max_time_minutes'] + 2 for n in names) * 60\n",
+    "\n",
+    "\n",
+    "_models = sorted({VARIANT_SPECS[n]['model'] for n in ACTIVE_VARIANTS})\n",
+    "if len(_models) != 1:\n",
+    "    raise SystemExit('Interleaved evaluation needs one model per run, got ' + str(_models)\n",
+    "                     + '. Run each model separately with RUN_VARIANTS or ONLY_VARIANT.')\n",
+    "REGISTRY = ensure_server(_models[0])\n",
+    "EVALUATORS = {n: make_evaluator(n, VARIANT_SPECS[n], REGISTRY) for n in ACTIVE_VARIANTS}\n",
+    "\n",
+    "ROWS = []\n",
+    "DISABLED = {}\n",
+    "COMPLETED_TASKS = []\n",
+    "_ERR_STREAK = {n: 0 for n in ACTIVE_VARIANTS}\n",
+    "_limit = MAX_TASKS if MAX_TASKS else len(TASK_ORDER)\n",
+    "_worst = worst_case_task_seconds(ACTIVE_VARIANTS)\n",
+    "\n",
+    "for _idx, _task in enumerate(TASK_ORDER[:_limit], start=1):\n",
+    "    _left = STOP_AFTER_MINUTES * 60 - (time.time() - RUN_STARTED)\n",
+    "    if _left < _worst:\n",
+    "        print('\\nStopping before task ' + str(_idx) + ': ' + str(round(_left / 60.0, 1))\n",
+    "              + ' min left, the worst case for one more task is ' + str(round(_worst / 60.0, 1)) + ' min.')\n",
+    "        break\n",
+    "    _live = [n for n in variant_order(_idx, ACTIVE_VARIANTS) if n not in DISABLED]\n",
+    "    if not _live:\n",
+    "        print('Every variant is disabled; stopping.')\n",
+    "        break\n",
+    "    print('\\n=== task ' + str(_idx) + '/' + str(_limit) + ': ' + _task.instance_id + ' ('\n",
+    "          + str(round((time.time() - RUN_STARTED) / 60.0, 1)) + ' min elapsed) order=' + str(_live))\n",
+    "    for _name in _live:\n",
+    "        _rec = run_one(EVALUATORS[_name], _name, _task, _idx, _limit)\n",
+    "        ROWS.append(_rec)\n",
+    "        if _rec['resolved'] is None:\n",
+    "            _ERR_STREAK[_name] += 1\n",
+    "            if _ERR_STREAK[_name] >= MAX_CONSECUTIVE_ERRORS:\n",
+    "                DISABLED[_name] = _rec['error']\n",
+    "                print('  ** ' + _name + ' raised ' + str(MAX_CONSECUTIVE_ERRORS)\n",
+    "                      + ' errors in a row; disabled for the rest of the run: ' + _rec['error'])\n",
+    "        else:\n",
+    "            _ERR_STREAK[_name] = 0\n",
+    "    COMPLETED_TASKS.append(_task.instance_id)\n",
+    "    _tally = {n: sum(1 for r in ROWS if r['variant'] == n and r['resolved']) for n in ACTIVE_VARIANTS}\n",
+    "    print('  running tally after ' + str(len(COMPLETED_TASKS)) + ' tasks: ' + str(_tally))\n",
 ]
 
 CELL_ANALYZE = [
-    "matrix = pd.concat(FRAMES, ignore_index=True) if FRAMES else pd.DataFrame()\n",
+    "import math\n",
+    "def _wilson(k, n, z=1.96):\n",
+    "    if n == 0:\n",
+    "        return (0.0, 0.0)\n",
+    "    p = k / n\n",
+    "    d = 1 + z * z / n\n",
+    "    c = (p + z * z / (2 * n)) / d\n",
+    "    h = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d\n",
+    "    return (round(c - h, 2), round(c + h, 2))\n",
+    "\n",
+    "\n",
+    "def _sign_p(wins, losses):\n",
+    "    # Exact one-sided binomial (McNemar) p-value: P(at least `wins` of the discordant tasks go the candidate's way).\n",
+    "    n = wins + losses\n",
+    "    if n == 0:\n",
+    "        return 1.0\n",
+    "    return sum(math.comb(n, k) for k in range(wins, n + 1)) / 2 ** n\n",
+    "\n",
+    "\n",
+    "matrix = pd.DataFrame(ROWS) if ROWS else pd.DataFrame()\n",
     "GATE_PASSED = False\n",
     "GATE_REASON = 'no measurements'\n",
     "PROMOTE_TARGET = 'V0_champion'\n",
+    "EXPECTED_TASKS = 0\n",
+    "\n",
+    "if not matrix.empty:\n",
+    "    _dropped = sorted(set(matrix['variant']) & set(DISABLED))\n",
+    "    if _dropped:\n",
+    "        print('Dropped variants that errored repeatedly (not measured): ' + str(_dropped))\n",
+    "        matrix = matrix[~matrix['variant'].isin(DISABLED)]\n",
     "\n",
     "if matrix.empty:\n",
     "    print('No results collected. Check the variant errors above.')\n",
     "else:\n",
+    "    matrix = matrix.copy()\n",
     "    matrix['resolved'] = pd.to_numeric(matrix['resolved'], errors='coerce').fillna(0).astype(int)\n",
     "    matrix['patch_chars'] = pd.to_numeric(matrix['patch_chars'], errors='coerce').fillna(0).astype(int)\n",
+    "    matrix['duration_s'] = pd.to_numeric(matrix['duration_s'], errors='coerce')\n",
+    "    matrix['tool_calls'] = pd.to_numeric(matrix['tool_calls'], errors='coerce')\n",
+    "\n",
+    "    # Paired analysis only makes sense on tasks that EVERY variant completed.\n",
+    "    _nv = matrix['variant'].nunique()\n",
+    "    _cnt = matrix.groupby('instance_id')['variant'].nunique()\n",
+    "    _common = set(_cnt[_cnt == _nv].index)\n",
+    "    if len(_common) < matrix['instance_id'].nunique():\n",
+    "        print('Ignoring ' + str(matrix['instance_id'].nunique() - len(_common))\n",
+    "              + ' task(s) not completed by every variant.')\n",
+    "    matrix = matrix[matrix['instance_id'].isin(_common)].copy()\n",
+    "    EXPECTED_TASKS = len(_common)\n",
     "\n",
     "    # ---- unscoreable tasks (environment, not the agent) --------------------\n",
     "    # Verification that errors BEFORE any assertion runs (missing test dependency,\n",
-    "    # broken fixture) fails for every possible patch, so it is an environment\n",
-    "    # property. The signature must be identical for all variants; a patch-caused\n",
-    "    # failure differs between variants and stays in the denominator.\n",
+    "    # broken fixture) fails for every possible patch. The signature must appear for\n",
+    "    # EVERY variant and every variant must have failed; a patch-caused failure\n",
+    "    # differs between variants and stays in the denominator.\n",
     "    import importlib.util\n",
     "    import re as _re\n",
     "    ENV_FIXTURE = 'recursive dependency involving fixture'\n",
@@ -670,10 +655,6 @@ CELL_ANALYZE = [
     "    _env_by_task = {}\n",
     "    for _tid, _grp in matrix.groupby('instance_id'):\n",
     "        _why = sorted({str(r) for r in _grp['env_reason'] if str(r).strip()})\n",
-    "        # The signature must hold for EVERY variant, and every variant must have\n",
-    "        # failed: a single variant's patch-caused import error, or a task some\n",
-    "        # variant actually solved, proves the task is scoreable. Excluding it\n",
-    "        # anyway would drop it from the denominator and hide a real regression.\n",
     "        _all_env = len(_grp) >= 2 and all(str(r).strip() for r in _grp['env_reason'])\n",
     "        _all_failed = all(int(v) == 0 for v in _grp['resolved'])\n",
     "        if _why and _all_env and _all_failed:\n",
@@ -697,7 +678,7 @@ CELL_ANALYZE = [
     "        mean_calls=('tool_calls', 'mean'),\n",
     "        mean_seconds=('duration_s', 'mean'),\n",
     "    )\n",
-    "    summary['resolve_rate'] = (summary['resolved'] / summary['tasks']).round(3)\n",
+    "    summary['rate'] = (summary['resolved'] / summary['tasks']).round(3)\n",
     "    _sc = matrix[matrix['scorable']]\n",
     "    if len(_sc):\n",
     "        _agg = _sc.groupby('variant').agg(scorable_tasks=('instance_id', 'count'),\n",
@@ -706,24 +687,25 @@ CELL_ANALYZE = [
     "        summary['scorable_rate'] = (summary['scorable_resolved'] / summary['scorable_tasks']).round(3)\n",
     "    summary['mean_calls'] = summary['mean_calls'].round(1)\n",
     "    summary['mean_seconds'] = summary['mean_seconds'].round(1)\n",
+    "    summary['proj_official_h'] = (\n",
+    "        summary['mean_seconds'] * HIDDEN_TASKS_ESTIMATE / 3600.0).round(1)\n",
     "    display(summary.sort_index())\n",
+    "\n",
+    "    print('proj_official_h = ' + str(HIDDEN_TASKS_ESTIMATE) + ' tasks x mean agent seconds; the README names a '\n",
+    "          + str(OFFICIAL_LIMIT_HOURS) + ' h limit. Phase 2 verification time is not included, so treat values above '\n",
+    "          + '10.0 h as a risk.')\n",
+    "    for vname, row in summary.iterrows():\n",
+    "        if row['proj_official_h'] > 10.0:\n",
+    "            print('  ** ' + str(vname) + ' projects to ' + str(row['proj_official_h'])\n",
+    "                  + ' h: too close to the official limit.')\n",
     "\n",
     "    print('\\nPer-task detail (1 = resolved):')\n",
     "    display(matrix.pivot(index='instance_id', columns='variant', values='resolved').fillna(-1).astype(int))\n",
     "\n",
-    "    if 'test_output' in matrix.columns:\n",
-    "        _bad = matrix[(matrix['variant'] == 'V0_champion') & (matrix['resolved'] == 0)]\n",
-    "        for _, _row in _bad.head(4).iterrows():\n",
-    "            _text = str(_row.get('test_output') or '')\n",
-    "            if _text.strip():\n",
-    "                print('\\n--- ' + str(_row['instance_id']) + ' verification output (first 1500 chars) ---')\n",
-    "                print(_text[:1500])\n",
+    "    print('\\nCoverage: ' + str(EXPECTED_TASKS) + ' tasks completed by all ' + str(_nv) + ' variants')\n",
     "\n",
-    "    expected = len(SUBSET)\n",
-    "    coverage = {str(k): int(v) for k, v in matrix.groupby('variant')['instance_id'].nunique().items()}\n",
-    "    print('\\nCoverage: ' + str(coverage) + ' of ' + str(expected) + ' tasks')\n",
-    "\n",
-    "    if 'V0_champion' not in summary.index:\n",
+    "    _variants = [str(v) for v in summary.index]\n",
+    "    if 'V0_champion' not in _variants:\n",
     "        if ONLY_VARIANT:\n",
     "            best = str(summary['resolved'].idxmax())\n",
     "            PROMOTE_TARGET = best\n",
@@ -731,90 +713,73 @@ CELL_ANALYZE = [
     "            GATE_REASON = 'confirmation run for ' + best + '; no champion comparison requested'\n",
     "            print('Confirmation mode: packaging ' + best + ' without a champion comparison.')\n",
     "        else:\n",
-    "            GATE_PASSED = False\n",
     "            GATE_REASON = 'V0_champion produced no measurements; refusing to promote blind'\n",
     "            print('GATE FAILED: ' + GATE_REASON)\n",
-    "    elif expected < MIN_TASKS_FOR_GATE:\n",
-    "        GATE_PASSED = False\n",
-    "        GATE_REASON = ('subset has only ' + str(expected) + ' tasks; gate needs at least '\n",
-    "                       + str(MIN_TASKS_FOR_GATE))\n",
+    "    elif EXPECTED_TASKS < MIN_COMMON_TASKS:\n",
+    "        GATE_REASON = ('only ' + str(EXPECTED_TASKS) + ' tasks were completed by every variant; the gate needs '\n",
+    "                       + str(MIN_COMMON_TASKS) + '. Raise STOP_AFTER_MINUTES or run fewer variants.')\n",
     "        print('GATE FAILED: ' + GATE_REASON)\n",
-    "    elif int(summary.loc['V0_champion', 'tasks']) < expected:\n",
-    "        GATE_PASSED = False\n",
-    "        GATE_REASON = ('champion covered only '\n",
-    "                       + str(int(summary.loc['V0_champion', 'tasks'])) + '/' + str(expected) + ' tasks')\n",
+    "    elif not len(_sc):\n",
+    "        GATE_REASON = 'no scorable tasks in this environment'\n",
     "        print('GATE FAILED: ' + GATE_REASON)\n",
     "    else:\n",
-    "        gate_summary = (_sc.groupby('variant').agg(\n",
-    "            tasks=('instance_id', 'count'),\n",
-    "            resolved=('resolved', 'sum'),\n",
-    "            empty_patch=('failed_empty', 'sum'),\n",
-    "            mean_seconds=('duration_s', 'mean'),\n",
-    "        ) if len(_sc) else summary)\n",
-    "        champ = gate_summary.loc['V0_champion']\n",
-    "        champ_tasks = set(_sc[(_sc['variant'] == 'V0_champion') & (_sc['resolved'] == 1)]['instance_id'])\n",
-    "        champ_failed = set(_sc[_sc['variant'] == 'V0_champion']['instance_id']) - champ_tasks\n",
-    "        cand_solved = set(_sc[(_sc['variant'] != 'V0_champion') & (_sc['resolved'] == 1)]['instance_id'])\n",
-    "        achievable = sorted(champ_failed & cand_solved)\n",
-    "        headroom = len(achievable)\n",
-    "        REQUIRED_MARGIN = max(1, min(MIN_MARGIN, headroom))\n",
-    "        print('\\nScorable champion failures: ' + str(len(champ_failed))\n",
-    "              + ' | reachable on this subset (solved by at least one candidate): ' + str(headroom)\n",
-    "              + (': ' + ', '.join(achievable) if achievable else ''))\n",
-    "        print('Required margin: +' + str(REQUIRED_MARGIN) + ' (ceiling +' + str(MIN_MARGIN)\n",
-    "              + '), ZERO regressions against the champion, no failed empty patches, <= '\n",
-    "              + str(MAX_SLOWDOWN) + 'x slowdown')\n",
-    "        if REQUIRED_MARGIN < MIN_MARGIN:\n",
-    "            print('Margin relaxed from +' + str(MIN_MARGIN) + ' to +' + str(REQUIRED_MARGIN)\n",
-    "                  + ': only ' + str(headroom) + ' champion failure(s) were reachable by any candidate'\n",
-    "                  + ' on this subset, so a +' + str(MIN_MARGIN) + ' gate could never fire.\\n')\n",
+    "        champ_solved = set(_sc[(_sc['variant'] == 'V0_champion') & (_sc['resolved'] == 1)]['instance_id'])\n",
+    "        champ_secs = float(_sc[_sc['variant'] == 'V0_champion']['duration_s'].mean())\n",
+    "        champ_empty = int(_sc[_sc['variant'] == 'V0_champion']['failed_empty'].sum())\n",
+    "        print('\\nGate: net wins >= +' + str(MIN_NET_WINS) + ' AND exact one-sided sign-test p <= ' + str(GATE_ALPHA)\n",
+    "              + ' AND no extra failed empty patches AND <= ' + str(MAX_SLOWDOWN) + 'x champion time.')\n",
     "        gate_rows = []\n",
-    "        for name in [str(v) for v in summary.index if v != 'V0_champion']:\n",
-    "            row = gate_summary.loc[name] if name in gate_summary.index else summary.loc[name]\n",
-    "            cand_tasks = set(_sc[(_sc['variant'] == name) & (_sc['resolved'] == 1)]['instance_id'])\n",
-    "            wins = sorted(cand_tasks - champ_tasks)\n",
-    "            losses = sorted(champ_tasks - cand_tasks)\n",
-    "            margin = int(row['resolved'] - champ['resolved'])\n",
-    "            empty_delta = int(row['empty_patch'] - champ['empty_patch'])\n",
-    "            slowdown = round(float(row['mean_seconds']) / float(champ['mean_seconds']), 2) if champ['mean_seconds'] else 99.0\n",
-    "            complete = int(summary.loc[name, 'tasks']) == expected\n",
-    "            qualified = bool(complete and margin >= REQUIRED_MARGIN and not losses\n",
-    "                             and empty_delta <= 0 and slowdown <= MAX_SLOWDOWN)\n",
+    "        for name in [v for v in _variants if v not in CONTROLS]:\n",
+    "            cs = _sc[_sc['variant'] == name]\n",
+    "            cand_solved = set(cs[cs['resolved'] == 1]['instance_id'])\n",
+    "            wins = sorted(cand_solved - champ_solved)\n",
+    "            losses = sorted(champ_solved - cand_solved)\n",
+    "            net = len(wins) - len(losses)\n",
+    "            p = _sign_p(len(wins), len(losses))\n",
+    "            empty_delta = int(cs['failed_empty'].sum()) - champ_empty\n",
+    "            slowdown = round(float(cs['duration_s'].mean()) / champ_secs, 2) if champ_secs else 99.0\n",
+    "            why = []\n",
+    "            if net < MIN_NET_WINS:\n",
+    "                why.append('net ' + format(net, '+d') + ' < +' + str(MIN_NET_WINS))\n",
+    "            if p > GATE_ALPHA:\n",
+    "                why.append('p=' + format(p, '.3f') + ' > ' + str(GATE_ALPHA))\n",
+    "            if empty_delta > 0:\n",
+    "                why.append('failed empty patches +' + str(empty_delta))\n",
+    "            if slowdown > MAX_SLOWDOWN:\n",
+    "                why.append('slowdown ' + str(slowdown) + 'x > ' + str(MAX_SLOWDOWN) + 'x')\n",
     "            gate_rows.append({\n",
     "                'variant': name,\n",
-    "                'resolved': int(row['resolved']),\n",
-    "                'margin': margin,\n",
-    "                'empty_patch': int(row['empty_patch']),\n",
+    "                'resolved': int(len(cand_solved)),\n",
+    "                'wins': len(wins),\n",
+    "                'losses': len(losses),\n",
+    "                'net': net,\n",
+    "                'p_value': round(p, 3),\n",
     "                'empty_delta': empty_delta,\n",
     "                'slowdown': slowdown,\n",
-    "                'complete': complete,\n",
-    "                'regressions': len(losses),\n",
-    "                'qualified': qualified,\n",
-    "                'candidate_only_wins': len(wins),\n",
-    "                'wins': ', '.join(wins) if wins else '-',\n",
-    "                'losses': ', '.join(losses) if losses else '-',\n",
+    "                'qualified': not why,\n",
+    "                'blocked_by': '; '.join(why) if why else '-',\n",
+    "                'win_tasks': ', '.join(wins) if wins else '-',\n",
+    "                'loss_tasks': ', '.join(losses) if losses else '-',\n",
     "            })\n",
-    "        gate = pd.DataFrame(gate_rows).sort_values(\n",
-    "            ['qualified', 'margin', 'resolved'], ascending=[False, False, False])\n",
-    "        display(gate)\n",
-    "\n",
-    "        qualified_rows = gate[gate['qualified']]\n",
-    "        if len(qualified_rows):\n",
-    "            best = qualified_rows.sort_values(['resolved', 'slowdown'], ascending=[False, True]).iloc[0]\n",
-    "            PROMOTE_TARGET = str(best['variant'])\n",
-    "            GATE_PASSED = True\n",
-    "            GATE_REASON = ('cleared gate: +' + str(int(best['margin'])) + ' tasks, '\n",
-    "                           + str(int(best['regressions'])) + ' regressions, empty delta '\n",
-    "                           + str(int(best['empty_delta'])) + ', slowdown ' + str(best['slowdown']) + 'x')\n",
-    "            print('GATE PASSED: ' + PROMOTE_TARGET + ' ' + GATE_REASON)\n",
-    "        else:\n",
-    "            PROMOTE_TARGET = 'V0_champion'\n",
-    "            GATE_PASSED = False\n",
-    "            GATE_REASON = ('no candidate reached +' + str(REQUIRED_MARGIN) + ' tasks with zero regressions,'\n",
-    "                           ' no empty-patch increase and <= ' + str(MAX_SLOWDOWN) + 'x slowdown')\n",
+    "        if not gate_rows:\n",
+    "            GATE_REASON = 'no candidate variants were run'\n",
     "            print('GATE FAILED: ' + GATE_REASON)\n",
-    "            print('submission.zip will hold the UNCHANGED 0.20 champion: it cannot beat your current best.')\n",
-    "            print('Iterate on the candidates, or set PROMOTE=<variant> to package one anyway.')\n",
+    "        else:\n",
+    "            gate = pd.DataFrame(gate_rows).sort_values(['qualified', 'net', 'resolved'], ascending=[False, False, False])\n",
+    "            display(gate)\n",
+    "            _ok = gate[gate['qualified']]\n",
+    "            if len(_ok):\n",
+    "                best = _ok.sort_values(['net', 'slowdown'], ascending=[False, True]).iloc[0]\n",
+    "                PROMOTE_TARGET = str(best['variant'])\n",
+    "                GATE_PASSED = True\n",
+    "                GATE_REASON = ('cleared gate: net ' + format(int(best['net']), '+d') + ' (' + str(int(best['wins']))\n",
+    "                               + ' wins, ' + str(int(best['losses'])) + ' losses), p=' + str(best['p_value'])\n",
+    "                               + ', slowdown ' + str(best['slowdown']) + 'x')\n",
+    "                print('GATE PASSED: ' + PROMOTE_TARGET + ' ' + GATE_REASON)\n",
+    "            else:\n",
+    "                GATE_REASON = 'no candidate cleared the statistical gate (see blocked_by above)'\n",
+    "                print('GATE FAILED: ' + GATE_REASON)\n",
+    "                print('submission.zip will hold the unchanged champion CONFIGURATION.')\n",
     "\n",
     "    print('\\nPromotion target: ' + PROMOTE_TARGET + ' (gate passed: ' + str(GATE_PASSED) + ')')\n",
 ]
@@ -822,16 +787,12 @@ CELL_ANALYZE = [
 CELL_DIAGNOSE = [
     "TASK_BY_ID = {t.instance_id: t for t in ALL_TASKS}\n",
     "if not matrix.empty:\n",
-    "    # Every task failed by any variant, promoted variant first. The problem\n",
-    "    # statement comes first: it is the only text the agent actually saw, so it\n",
-    "    # decides whether a failure was knowable. Gold/test patches are dev-set\n",
-    "    # evidence for designing the next run, never visible to the agent.\n",
     "    focus = []\n",
     "    _order = [PROMOTE_TARGET] + [str(v) for v in sorted(set(matrix['variant'])) if v != PROMOTE_TARGET]\n",
     "    for _name in _order:\n",
     "        _sub = matrix[(matrix['variant'] == _name) & (matrix['resolved'] == 0)]\n",
     "        focus.extend(_sub['instance_id'].tolist())\n",
-    "    focus = list(dict.fromkeys(focus))\n",
+    "    focus = list(dict.fromkeys(focus))[:DIAG_MAX]\n",
     "    for _task_id in focus:\n",
     "        _t = TASK_BY_ID.get(_task_id)\n",
     "        if _t is None:\n",
@@ -872,9 +833,9 @@ CELL_PACKAGE = [
     "else:\n",
     "    print('=' * 90)\n",
     "    print('GATE FAILED: ' + GATE_REASON)\n",
-    "    print('submission.zip still holds the UNCHANGED 0.20 champion (' + promote_name + ').')\n",
-    "    print('Submitting it reproduces 0.20 exactly - it cannot beat your current best score.')\n",
-    "    print('It exists so you always have an artifact to submit; iterate to do better.')\n",
+    "    print('submission.zip holds the unchanged champion CONFIGURATION (V0_champion).')\n",
+    "    print('Submitting it re-runs the same agent, not the same score: this config has scored 0.20, 0.13, and 0.17.')\n",
+    "    print('It exists so you always have an artifact to submit; it is not evidence of improvement.')\n",
     "    print('=' * 90)\n",
     "\n",
     "if promote_name not in VARIANT_SPECS:\n",
@@ -887,9 +848,6 @@ CELL_PACKAGE = [
     "    if not alt.is_file():\n",
     "        raise SystemExit('No root agent config in ' + str(promote_dir))\n",
     "\n",
-    "# submission.zip is ALWAYS written so there is never a run without an artifact.\n",
-    "# When the gate fails its content is the unchanged 0.20 champion; the banner above\n",
-    "# says so, and scripts/validate_submission.py can re-check the archive offline.\n",
     "zip_name = 'submission.zip'\n",
     "zip_path = WORKING_DIR / zip_name\n",
     "with zipfile.ZipFile(zip_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:\n",
@@ -921,46 +879,46 @@ CELLS = [
     ]),
     ("code", CELL_SETUP),
     ("markdown", [
-        "## 2. Fixed Task Subset\n",
+        "## 2. Fixed Task Subset & Interleaved Task Ordering\n",
         "\n",
-        "Randomly sampled within each repository with a fixed seed, so every variant sees the same work and the subset is not biased toward the lowest task ids. Default is 4 tasks per repository (the recorded Run 7/8 subset holds 13 tasks); override with `TASKS_PER_REPO`.\n",
+        "Builds the task queue: the 13-task Run 6-8 base subset first, then the remaining dev tasks in seeded shuffled order. Tasks form the outer loop; variants are shuffled per task.\n",
     ]),
     ("code", CELL_DATA),
     ("markdown", [
         "## 3. Prompts and Variant Matrix\n",
         "\n",
-        "`V0_champion` is the exact 0.20 config. `V6_repair2` is this run's candidate: `V5_repair`'s repair rules plus four new ones aimed at the failures Run 7 left open. `V5_repair` is Run 7's measured best, kept as the control so `V6 - V5` isolates the new rules. `V7_budget` is defined but not active (measured 4/13, strictly worse). Each variant writes its own `eval_config.yaml` from its spec.\n",
+        "`V0_champion` is the exact 0.20 config (9 tools, 30 calls, 8 min). `V10_clean40` is the Run 10 candidate: clean 6-tool minimal registry, 40-call / 7-min decoupled budget, and lean early-edit prompt.\n",
     ]),
     ("code", CELL_PROMPTS),
     ("code", CELL_VARIANTS),
     ("markdown", [
         "## 4. Inference Server\n",
         "\n",
-        "One server per model, restarted only when the model changes.\n",
+        "One local vLLM server per model, configured for 4x L4 GPUs.\n",
     ]),
     ("code", CELL_SERVER),
     ("markdown", [
-        "## 5. Paired Evaluation\n",
+        "## 5. Interleaved Paired Evaluation\n",
         "\n",
-        "Each `(variant, task)` pair is isolated: a failure is recorded and the run continues. A global stop at 660 minutes prevents the notebook from being killed before results are written; a truncated run cannot pass the gate.\n",
+        "Evaluates variants interleaved across tasks in randomized order per task. Stops safely before STOP_AFTER_MINUTES.\n",
     ]),
     ("code", CELL_RUN),
     ("markdown", [
         "## 6. Results and Promotion Gate\n",
         "\n",
-        "Aggregate rates (all tasks and scorable-only), the per-task pivot, and an explicit gate table. Tasks whose verification dies before an assertion are flagged as unscoreable and excluded: no patch can pass them. A candidate must beat `V0_champion` by `max(1, min(3, achievable headroom))` tasks, lose **none** of the tasks the champion solved, add no failed empty patches, and be at most 1.875x slower.\n",
+        "Paired McNemar sign-test and net-win promotion gate on scorable tasks.\n",
     ]),
     ("code", CELL_ANALYZE),
     ("markdown", [
         "## 7. Failed-Task Diagnostics\n",
         "\n",
-        "Prints the **problem statement the agent actually saw**, the hints, the published `test_patch`, and the gold `patch` when exposed, for every task failed by any variant. Read the problem statement first: it decides whether a failure was knowable from the issue text. This is dev-set analysis only; the agent never sees these patches.\n",
+        "Prints problem statements and gold/test patches for failed tasks.\n",
     ]),
     ("code", CELL_DIAGNOSE),
     ("markdown", [
         "## 8. Package the Selected Variant\n",
         "\n",
-        "Writes `/kaggle/working/submission.zip` **always**: the promoted candidate when the gate passes, otherwise the unchanged 0.20 champion, with a banner that says submitting it reproduces 0.20. Set `PROMOTE='<variant>'` to override, or `ONLY_VARIANT='<variant>'` for a confirmation run.\n",
+        "Writes `/kaggle/working/submission.zip` always: promoted candidate on pass, unchanged champion on fail.\n",
     ]),
     ("code", CELL_PACKAGE),
 ]
