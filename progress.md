@@ -19,12 +19,13 @@
 - Standing across all scored runs: 0.20 / 0.17 / 0.15 / 0.18 / 0.12. Four of five configs landed below the Run 1 champion, and the 0.12 is the official sample control, so the custom-prompt line has still produced no net gain.
 - Run 7 executed on Kaggle 2026-11-12 (kernel version 10, status `COMPLETE`) and **failed its promotion gate again**: `V0_champion` 5/13, `V5_repair` **6/13**, `V7_budget` 4/13. No candidate reached the required +3, so the notebook wrote `submission_gate_failed.zip` (2,909 B, the 0.20 champion) and **no `submission.zip`**.
 - Run 8/9 executed on Kaggle (`gemma-4-developer-agent-2`, 31 tasks across 4 variants): `V0_champion` **10/31**, `V0_replicate` **10/31**, `V8_repair30` **9/31**, `V9_think8k` **8/31**. Gate failed by design; `submission.zip` preserved `V0_champion`.
-- **Leaderboard submissions with `V0_champion`**:
-  - Run 1 (submission `57918661`, 2026-11-02): **0.20** (~26/129 tasks)
-  - Submission `58343141` (2026-11-14): **0.13** (~17/129 tasks)
-  - Submission `58403895` (2026-11-15): **0.17** (~22/129 tasks)
-  - The mean performance of the exact champion on the hidden set is **0.168** (~17/129 to 26/129 tasks), revealing that 0.20 was the high-variance tail of the baseline.
-- **Standing across all scored runs**: 0.20 / 0.17 / 0.15 / 0.18 / 0.12 / 0.13 / 0.17. Prompt engineering and extended thinking have saturated against the 8-minute per-task wall clock and 31B INT4 latency.
+- Leaderboard submissions with `V0_champion`:
+  - Run 1 (submission `57918661`, 2026-11-02): **0.20** (~26/129 tasks, ~12/58 public LB tasks)
+  - Submission `58343141` (2026-11-14): **0.13** (~17/129 tasks, ~8/58 tasks)
+  - Submission `58403895` (2026-11-15): **0.17** (~22/129 tasks, ~10/58 tasks)
+  - Submission `58527314` (2026-11-18): **0.13** (~17/129 tasks, ~8/58 tasks)
+  - The mean performance of the exact champion on the hidden set is **0.158** (~15.8% resolution rate), revealing that 0.20 was the high-variance tail of the baseline.
+- **Standing across all scored runs**: 0.20 / 0.17 / 0.15 / 0.18 / 0.12 / 0.13 / 0.17 / 0.13. Prompt engineering and extended thinking have saturated against the 8-minute per-task wall clock and 31B INT4 latency.
 
 ## Competition snapshot
 
@@ -45,6 +46,10 @@ The required submission is a `submission.zip` with a root `agent.yaml`. The scor
 | 7 | Exact 0.20 champion + `V5_repair` / `V7_budget` | `gemma-4-31b-it-qat-w4a16-ct` | not submitted (champion held at 0.20) | Gate failed by design: champion **5/13**, `V5_repair` **6/13** (+1), `V7_budget` 4/13. Wrote `submission_gate_failed.zip` = 0.20 champion. See "Run 7 post-mortem". |
 | 8 | Headroom gate + V6_repair2 (sub 58343141) | `gemma-4-31b-it-qat-w4a16-ct` | **0.13** | Gate failed; fallback packaged V0_champion (SHA-256 `67ede5...`). Scored 17/129 tasks on hidden set. |
 | 9 | 31-task paired eval: V0_champ / V0_rep / V8_repair30 / V9_think8k (sub 58403895) | `gemma-4-31b-it-qat-w4a16-ct` | **0.17** | Gate failed (champ 10/31, rep 10/31, V8 9/31, V9 8/31). Fallback packaged V0_champion. Scored 22/129 on hidden set. |
+| 10 | Clean 6-Tool + 40-Call Decoupled Budget + Lean Prompt (`V10_clean40` vs `V0_champion`, 61 tasks) (sub 58527314) | `gemma-4-31b-it-qat-w4a16-ct` | **0.13** | Gate failed (champ 18/61, V10 17/61, net -1). Fallback packaged V0_champion. Scored ~8/58 on hidden set. See [RUN10_POST_MORTEM_AND_PLANNING_BRIEF.md](./RUN10_POST_MORTEM_AND_PLANNING_BRIEF.md). |
+| 11 | Frontier Architecture + `include_thoughts: false` + Curated 16-Task Benchmark (`V11_frontier` vs `V0_champion`) (Kaggle v9, COMPLETE) | `gemma-4-31b-it-qat-w4a16-ct` | not submitted (gate failed) | Gate failed by design: V0 6/16 scorable, V11 5/16, net −1, p=1.000, empty_delta +2. See "Run 11 post-mortem" below. |
+| 12 | `V12_fast1024` (`thinking_budget: 1024`, `include_thoughts: true`, 6 tools, 40 calls / 8m / 90s) vs `V0_champion` (32 tasks) | `gemma-4-31b-it-qat-w4a16-ct` | not submitted (gate failed) | V12 **13/27** scorable vs V0 **11/27** (+4 wins, −2 losses, net +2, p=0.344, empty_delta +1, slowdown 1.20x). Gate failed; fell back to `V0_champion`. See "Run 12 post-mortem". |
+| 13 | `V13_fast1024` (Run 12 + ban repro `write_file`, anti-loop, call-16 edit deadline, 32 scorable tasks) vs `V0_champion` | `gemma-4-31b-it-qat-w4a16-ct` | running on Kaggle | Pushed to `basselashraf/gemma-4-developer-agent-2`. Targets net ≥ +3, p ≤ 0.15, empty_delta ≤ 0. |
 
 ### Run 4 analysis (0.15 -> 0.18, still below 0.20)
 
@@ -236,10 +241,104 @@ Run order is `V0`, `V6`, `V5`, so the new candidate is measured first. `V7_budge
 - Offline gate simulation: `python scripts/simulate_gate.py` (ALL CHECKS PASSED across pass_promo, no_gain, and env filtering).
 - Pushed to Kaggle: `basselashraf/gemma-4-developer-agent-2` **version 7** (`--no-run`).
 
-### Run 10 next actions
-1. Start Version 7 of `basselashraf/gemma-4-developer-agent-2` on Kaggle (GPU: 4x L4).
-2. Monitor interleaved task progress: `V0_champion` vs `V10_clean40`.
-3. Check final gate block: submit `submission.zip` if gate reports `PASSED`.
+### Run 10 post-mortem (2026-11-18, sub 58527314, scored 0.13)
+- **Execution**: Run completed in 37,440 s (~10.4 hours) across 61 tasks per variant (122 task runs).
+- **Outcome**: `V0_champion` resolved 18/61 (29.5%), `V10_clean40` resolved 17/61 (27.9%). V10 won 1 (`fastapi_15589`), V0 won 2 (`fastapi_14419`, `rich_3521`), 16 both passed, 42 both failed. Net wins: -1.
+- **Gate**: Failed by design (`net_wins < 3`). The notebook fell back to packaging `V0_champion` into `submission.zip`. The user submitted this fallback, producing the 4th score for the champion on the public leaderboard (0.13).
+- **Root-cause classification of the 42 mutual failures**:
+  1. *Environment unscoreable*: 19/42 tasks (45%) fail due to missing dependencies (`inline_snapshot`, `dirty_equals`, `httpbin` fixture recursion).
+  2. *Wall-clock timeouts*: 5/42 tasks exhausted 7-8 min in only 6-15 turns due to INT4 turn latency.
+  3. *Exact assertion/regex mismatches*: 6/42 tasks (e.g. `fastapi_15588` wrote wrong error string).
+  4. *Subtle logic/export regressions*: 12/42 tasks (e.g. `httpx_3672` broke `Stream` export, `rich_3296` returned `ipython`).
+- **Comprehensive Brief**: See [RUN10_POST_MORTEM_AND_PLANNING_BRIEF.md](./RUN10_POST_MORTEM_AND_PLANNING_BRIEF.md) for the complete analysis and prompt/harness specifications prepared for frontier model planning.
+
+## Run 11 - Frontier Architecture + include_thoughts: false + Curated Scorable Benchmark (`V11_frontier` vs `V0_champion`)
+
+**Question.** Can stripping thoughts from message history (`include_thoughts: false`), removing the 3 graph tools (clean 6-tool registry), applying the frontier-designed verification prompt (`FRONTIER_PROMPT`), and running on a curated 16-task scorable benchmark beat the 0.20 champion in ~2.0-2.5 hours?
+
+**Key Architectural Levers:**
+1. **`include_thoughts: false`**: Per-turn reasoning remains fully active during tool call generation, but `<thought>` tokens are excluded from subsequent turns' message history. Eliminates the KV cache ballooning that caused 6-turn timeouts in Run 10.
+2. **Clean 6-Tool Minimal Registry**: Zero graph tool schemas, no Section 6 prompt injection, saving ~400 tokens per turn.
+3. **Frontier Verification Prompt (`FRONTIER_PROMPT`, ~1,840 chars)**:
+   - Mandatory public symbol import checks (`from pkg import Symbol`) to catch collection/packaging errors (`httpx_3672`).
+   - Verbatim exception error message assertions to catch regex mismatches (`fastapi_15588`).
+   - Clean source-only rule banning `/workspace` scratch files and avoiding `/tmp` traversal traps.
+4. **Curated Scorable Benchmark (16 tasks)**: The 19 known environment-broken tasks (missing `inline_snapshot`, `dirty_equals`, `httpbin` fixture loops) are excluded upfront. Evaluates in ~2.0 to 2.5 hours instead of 10.4 hours.
+
+**Variants.**
+
+| Variant | Registry | Budget | Thoughts in History | Prompt | Lever under test |
+|---|---|---|---|---|---|
+| `V0_champion` | 9 tools (incumbent) | 30 calls / 8 min / 240s | true | 4,246 ch | Exact 0.20 reference control |
+| `V11_frontier` | 6 tools (clean) | 40 calls / 8 min / 120s | false | 1,840 ch | Frontier prompt + include_thoughts: false + clean 6 tools |
+
+**Design & Gate.**
+- Interleaved task outer-loop: 12-task base scorable subset first, then 4 more scorable tasks from seeded shuffled order (16 total).
+- Paired McNemar sign-test and net-win gate: `net_wins >= 2`, `p_value <= 0.10`, `empty_delta <= 0`, `slowdown <= 1.25x`.
+- Max runtime: capped at 200 minutes (~3.3 hours).
+- Offline gate simulation: `python scripts/simulate_gate.py` (ALL 13 CHECKS PASSED across `pass_promo`, `no_gain`, and `single_variant_env`).
+- Pushed to Kaggle: `basselashraf/gemma-4-developer-agent-2` **version 9** (`--no-run`).
+
+### Run 11 next actions
+1. Start Version 9 of `basselashraf/gemma-4-developer-agent-2` on Kaggle (GPU: 4x L4).
+2. Monitor interleaved progress: `V0_champion` vs `V11_frontier` across the 16 scorable tasks (expected runtime: ~2.0-2.5 hours).
+3. If the gate reports `GATE PASSED`, download and submit `submission.zip` to the competition. If it reports `GATE FAILED`, do not submit.
+
+## Run 11 post-mortem (2026-11-24)
+
+**Question.** Can `V11_frontier` (clean 6-tool registry, `include_thoughts: false`, 2,272-char `FRONTIER_PROMPT`) beat the 0.20 champion (`V0_champion`) by net ≥ +2 on the 16-task curated benchmark (≤12 tasks needed)?
+
+**Outcome:** Gate failed by design. `Gate passed: False | no candidate cleared the statistical gate (see blocked_by above)`. `submission.zip` holds the unchanged `V0_champion` (2,909 B).
+
+**Gate numbers (recomputed from `scratch/kernel_out_run11/results/matrix.csv`; the notebook's `display(gate)` table is not in the log).**
+- Scorable: 14/16 — `fastapi_14361` (missing `inline_snapshot`) and `requests_7505` (fixture recursion) excluded.
+- `V0_champion`: 6 resolved — fastapi_14077, fastapi_9425, requests_6644, rich_3882, rich_4077, rich_3521.
+- `V11_frontier`: 5 resolved — same set minus `rich_3521`.
+- Wins: 0; Losses: 1 (`rich_3521`); **net = −1** (< +2) → gate blocked.
+- **p = 1.000** (> 0.10): only 1 discordant task and it went to the champion.
+- **empty_delta = +2** (V11: `rich_3521` [timeout, 0 patch], `fastapi_15280` [exit 1, 0 patch], `rich_3064` [exit 1, 0 patch]; champion: `fastapi_15280` [exit 1, 0 patch]).
+- Slowdown: 0.89 — fine.
+- Common mutual failures (8): fastapi_14609, fastapi_15280, httpx_3672, requests_7309, requests_7315, rich_3064, rich_3296, rich_4070 — no wins available there either.
+
+**Why `V11_frontier` lost (root causes).**
+1. `rich_3521` — the single champion win. V11_frontier **timed out at the 8-min cap** (`t=480.9s`, exit −1, patch 0, "Agent exceeded session timeout (8 min)" in `scratch/kernel_out_run11/gemma-4-developer-agent-2.log`). From `scratch/kernel_out_run11/results/V11_frontier/traces/trace_rich_3521.json`: the agent spent the run probing `Segment.split_cells` with repeated `run_command` one-liners, received a continuation nudge at t≈472s, and never edited or submitted — the classic `rich_3521` wall seen in Run 6. V0_champion solved it (440-char patch, 415.7s, 20 calls).
+2. Empty-patch fails beyond the champion's: `fastapi_15280` hit the 40-call budget (exit 1, 0 patch, 40 calls — tool-budget exhaustion), `rich_3064` produced a 0-char patch (32 calls, 165s).
+3. Mutual failures (see above) were shared; `V11_frontier` lost nothing to the champion there.
+
+**Diagnostics & tools.** `scratch/analyze_run11.py` (summary + per-task matrix + env reasons), `scratch/inspect_run11_details.py`, `scratch/inspect_run11_traces.py`, `scratch/kernel_out_run11/gemma-4-developer-agent-2.log` (145937 B JSONL), `scratch/run11_log_summary.txt`, `scratch/run11_analyze_out.txt`, `scratch/run11_traces_out.txt`.
+
+**Next actions (Run 12).**
+- Rule candidate: edit early on `rich_3521`-type probes (edit by call ~12 per the repair prompt convention); ensure submit_patch is emitted before the 40-call budget.
+- Re-evaluate on the 16-task benchmark; target V11 ≥ +2 vs champion with the new gate.
+
+## Run 12 post-mortem (2026-11-29)
+
+**Question.** Can `V12_fast1024` (6 clean tools, `thinking_budget: 1024`, `include_thoughts: true`, 40 calls / 8 min / 90s timeout, `{problem_description}` + `{hints?}` pinned at bottom) beat `V0_champion` on a 32-task benchmark (`MIN_NET_WINS = 3`, `GATE_ALPHA = 0.15`, `MAX_SLOWDOWN = 1.25x`)?
+
+**Outcome:** Gate failed by design (`Gate passed: False | no candidate cleared the statistical gate (see blocked_by above)`). `submission.zip` (2,909 B) fell back to `V0_champion`.
+
+**Gate numbers (from `scratch/kernel_out_latest/results/matrix.csv`).**
+- Scorable: 27/32 — 5 auto-excluded as unscoreable (`fastapi_13786`, `fastapi_14371` [`dirty_equals`], `fastapi_14964` [`inline_snapshot`], `requests_6592`, `requests_7502` [`httpbin` fixture recursion]).
+- `V0_champion`: **11/27** (40.7%), 1 failed empty patch (`rich_3938`), mean 21.9 calls, mean 243.6 s.
+- `V12_fast1024`: **13/27** (48.1%), 2 failed empty patches (`fastapi_15661`, `fastapi_15800`), mean 30.9 calls, mean 291.5 s.
+- Wins (4): `fastapi_14419`, `fastapi_14616`, `rich_3777`, `rich_4077`. Losses (2): `rich_3521`, `rich_3882`. Both pass: 9. Both fail: 12.
+- Blocked by: `net +2 < +3`, `p = 0.344 > 0.15`, `failed empty patches +1` (`slowdown = 1.20x <= 1.25x` passed).
+
+**Root causes of the 2 losses & 2 empty patches.**
+1. `rich_3882` (loss) & `fastapi_15800` (empty patch): exhausted all 40 calls before the first real `edit_file`, hitting `BudgetExceeded (40 calls)` at step 42/43. On `rich_3882`, `V12` wrote `repro.py` and `repro_markup.py` via `write_file` and submitted a 1,511-byte patch containing only those two untracked scratch files.
+2. `fastapi_15661` (empty patch): ran `grep -r "release" . | grep "scripts"` 8 consecutive times and timed out at 487.3 s with 0 edits.
+3. `rich_3521` (loss): created 4 `repro*.py` files via `write_file` and submitted a 1,092-char patch that failed 4 `test_split_cells_mixed` tests.
+
+## Run 13 - hardened `V13_fast1024` (pushed and running)
+
+**Question.** Keeping the Run 12 architecture that reached 13/27 (`thinking_budget: 1024`, `include_thoughts: true`, 6 clean tools, 40 calls / 8 min / 90s timeout), do (1) banning `write_file` for repro/test scripts, (2) forbidding repeated identical `run_command`/`read_file` calls plus enforcing a call-16 first-edit deadline (never passing call 25 unedited), and (3) excluding the 5 newly identified unscoreable tasks clear the statistical gate (`net >= +3`, `p <= 0.15`, `empty_delta <= 0`, `slowdown <= 1.25x`) on 32 scorable tasks?
+
+**Expected metric.** Eliminate the `rich_3882` / `fastapi_15800` / `fastapi_15661` empty/late-edit regressions while retaining Run 12's +4 wins, targeting `>= 15/32` resolved (`net >= +3`, `p <= 0.15`, `empty_delta <= 0`).
+
+**Next actions (Run 13).**
+1. Wait for `basselashraf/gemma-4-developer-agent-2` Run 13 to finish on Kaggle (~5–6 h).
+2. Download outputs via `kaggle kernels output basselashraf/gemma-4-developer-agent-2 -p scratch/kernel_out_run13` and inspect `Gate passed` and `results/matrix.csv`.
+3. Submit `submission.zip` ONLY if `GATE PASSED`; otherwise diagnose remaining failures.
 
 ## Methodological Evolution & Empirical Insights
 

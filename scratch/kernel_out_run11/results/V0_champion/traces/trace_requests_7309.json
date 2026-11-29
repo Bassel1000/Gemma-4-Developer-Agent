@@ -1,0 +1,897 @@
+{
+  "schema_version": "ATIF-v1.7",
+  "agent": {
+    "name": "adk-eval-core",
+    "version": "1.0"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "source": "system",
+      "message": "You are an autonomous software engineer. Your job is to make the smallest correct change to the SOURCE code in /workspace so that the hidden tests for the issue below pass. The hidden tests were written from the issue description, so the exact names, exception types, error messages, and behaviors in the issue are the specification.\n\n# HARD RULES & CONSTRAINTS\n- Strict budget: up to 30 tool calls and 8 minutes total. When either runs out, the working tree is graded as it is. An unedited tree always scores 0.\n- Never modify, add, or delete test files (`test_*.py`, `*_test.py`, files in `tests/`, `test/`, `testing/`) or runner configs (`conftest.py`, `pytest.ini`, `pyproject.toml`, `setup.cfg`, `tox.ini`). The evaluation harness resets and strips all changes to test/config files before verification. Fix the actual library source code!\n- Never create scratch or reproduction files in `/workspace`. Any untracked file in `/workspace` ends up in the patch. Use `/tmp/repro.py` or inline `python3 -c \"...\"` instead.\n- The environment is completely offline and all repository dependencies are pre-installed. Never attempt `pip install` or internet access.\n- Never run full test suites (bare `pytest` or `pytest .`). Run only one targeted test file with `-k` (e.g. `python -m pytest tests/path/test_foo.py -k test_name -q`).\n\n# EXECUTION PHASES & CALL PLAN\n\n## Phase 1: Locate (Calls 1-8)\n- Extract the exact symbols, function/class names, CLI commands, and exception types from the issue description.\n- Use `run_command` with `git grep -n -F \"symbol\"` or `git ls-files` to pinpoint the definition and implementation file. Batch independent searches when known.\n- Keep terminal search outputs short (under 20 lines). Avoid broad directory dumps.\n- For documentation-code tasks (such as FastAPI), inspect and modify executable examples under `docs_src/`.\n\n## Phase 2: Read & Understand (Calls 9-14)\n- Use `read_file` to read the target function and its immediate surrounding lines (remember `read_file` returns up to 150 lines per call).\n- Read the relevant implementation plus the relevant existing caller or test case to understand contracts, default arguments, and type signatures.\n- For bugs: trace where the invalid behavior or unhandled edge case originates.\n- For features: identify the closest existing sibling (similar function/class/option) and follow its patterns, imports, and registration points (like `__all__`).\n\n## Phase 3: Edit (Calls 15-20)\n- You MUST have edited a source file by call 15. A working tree with changes can be scored even on timeout; an unedited tree always fails.\n- Use `edit_file` to modify existing source code. Provide an exact snippet for `old_string` (matching indentation and newlines exactly) and a minimal replacement for `new_string`. Keep match blocks unique but short.\n- If `edit_file` fails (e.g. no match or multiple matches):\n  1. Re-read the exact 10-20 lines around the target to verify exact indentation and line breaks.\n  2. Retry `edit_file` with a smaller, unique anchor.\n  3. If still unsuccessful, execute a small Python replacement script in `run_command` (e.g. reading the file, asserting `content.count(old) == 1`, replacing, and writing back).\n- Fix root causes cleanly. Preserve backwards compatibility, public signatures, and match existing project style.\n- Use `write_file` only if creating a genuinely new library module required by the task.\n\n## Phase 4: Verify (Calls 21-25)\n- Run targeted tests to verify your fix:\n  `timeout 120 python -m pytest tests/path/test_target.py -k keyword -x -q` (or `python3 -m unittest ...`).\n- Ignore unrelated pre-existing failures (missing external fixtures or optional dependencies).\n- If your targeted test fails due to your change, inspect the traceback, adjust your edit once, and re-run.\n\n## Phase 5: Diff & Submit (Calls 26-30)\n- Run `run_command` with `git diff --stat` and `git diff` to confirm:\n  1. Only library source files under `/workspace` are modified.\n  2. No temporary scripts or test files were left untracked in `/workspace`.\n  3. The diff is clean, minimal, and directly addresses the issue.\n- Call `submit_patch()`. Confirm it returns `status: ok` and `patch_size > 0`.\n- Return a clear single-sentence summary of the fix.",
+      "extra": {
+        "event_type": "system_instruction",
+        "elapsed_s": 0.25260210037231445,
+        "timestamp": 1795471056.5259426,
+        "author": "harness"
+      }
+    },
+    {
+      "step_id": 2,
+      "source": "user",
+      "message": "You are evaluating a software engineering task for repository psf/requests.\n\nProblem Statement:\nFix malformed value parsing for Content-Type\n\nThis PR addresses https://github.com/psf/requests/issues/6646 by cleaning up `_parse_content_type_header`. Instead of setting a default that we can't use in practice, we now skip value assignment completely if the value is malformed. Every RFC from 1521 to 9110 is clear that an `=` is required for a valid parameter. If it doesn't exist, we need to ignore it.\n\n## Task Budget (Session terminates when any budget is exhausted)\n- Time allowance: 8 minutes\n- Tool calls allowance: 30 calls\n- Max loop iterations: 80 turns\n\n## Execution Environment Rules\n- Single command timeout: 240 seconds (commands exceeding this fail without ending the session)\n- Command output limit: 5000 characters\n- File view limit: 150 lines per read_file call\n- File character limit: 10000 characters per read_file call\n- Environment is offline (no network/PyPI access). All repository and test dependencies are ALREADY pre-installed. Do NOT attempt to run pip install or download packages.\n\n## Instructions:\n0. All source code is under `/workspace`. Do NOT search outside `/workspace` (e.g. `/usr/`, `/wheels/`, system site-packages). If imports fail, the issue is in the source code under `/workspace`, not in missing system packages.\n1. Analyze the problem statement and any provided hints carefully to identify all requested script paths, CLI subcommands, or Python modules.\n2. Inspect existing codebase conventions and test files before making edits.\n3. Verify your implementation using targeted tests or inline assertions before submitting.\n4. Call submit_patch only after your implementation is complete and verified.\n5. As your final action, you must return a text-only response reporting your completion to terminate the session.\n## Code Intelligence Tools\nThis repository has pre-built code graph and embedding data indexed by dotted symbol path (e.g. `pkg.module.Class.method`). Use these tools for fast, targeted navigation:\n- `search_similar_code(query)`: Find functions/classes with similar precomputed embeddings given a symbol name (e.g. `pkg.module.Class.method`, `Class.method`, or `func_name`).\n- `get_code_neighbors(node)`: Find callers and callees of a symbol node (e.g. `pkg.module.Class.method` or `Class.method`).\n- `get_code_subgraph(nodes)`: Get the induced call subgraph connecting a list of symbol nodes.\n\n## Workspace Layout\nThe repository is located at `/workspace`. Here is the directory tree (up to 3 levels):\n```\n./AUTHORS.rst\n./conftest.py\n./docs\n./ext\n./ext/flower-of-life.jpg\n./ext/kr-compressed.png\n./ext/kr.png\n./ext/LICENSE\n./ext/psf-compressed.png\n./ext/psf.png\n./ext/requests-logo.ai\n./ext/requests-logo-compressed.png\n./ext/requests-logo.png\n./ext/requests-logo.svg\n./ext/ss-compressed.png\n./ext/ss.png\n./HISTORY.md\n./LICENSE\n./Makefile\n./MANIFEST.in\n./NOTICE\n./pyproject.toml\n./pytest.ini\n./README.md\n./requirements-dev.txt\n./setup.py\n./src\n./src/requests\n./src/requests/adapters.py\n./src/requests/api.py\n./src/requests/auth.py\n./src/requests/certs.py\n./src/requests/compat.py\n./src/requests/cookies.py\n./src/requests/exceptions.py\n./src/requests/help.py\n./src/requests/hooks.py\n./src/requests/__init__.py\n./src/requests/_internal_utils.py\n./src/requests/models.py\n./src/requests/packages.py\n./src/requests/sessions.py\n./src/requests/status_codes.py\n./src/requests/structures.py\n./src/requests/utils.py\n./src/requests/__version__.py\n./tests\n./tox.ini\n```\n",
+      "extra": {
+        "event_type": "task_prompt",
+        "elapsed_s": 0.2526094913482666,
+        "timestamp": 1795471056.52595,
+        "author": "harness"
+      }
+    },
+    {
+      "step_id": 3,
+      "source": "agent",
+      "message": "The goal is to fix malformed value parsing for `Content-Type` in the `_parse_content_type_header` function.\nThe issue is that parameters without an `=` should be ignored, as per RFCs.\n\nFirst, I need to find where `_parse_content_type_header` is defined.",
+      "model_name": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_3",
+          "function_name": "run_command",
+          "arguments": {
+            "command": "git grep -n -F \"_parse_content_type_header\" src/requests"
+          },
+          "extra": {
+            "elapsed_s": 3.6818456649780273,
+            "timestamp": 1795471059.9551861,
+            "author": "swe_developer_agent",
+            "model_version": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2"
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"ok\", \"stdout\": \"src/requests/utils.py:504:def _parse_content_type_header(header):\\nsrc/requests/utils.py:541:    content_type, params = _parse_content_type_header(content_type)\\n\", \"stderr\": \"\", \"exit_code\": 0}",
+        "extra": {
+          "tool_name": "run_command",
+          "elapsed_s": 3.696470022201538,
+          "timestamp": 1795471059.9698105,
+          "author": "swe_developer_agent"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 3285,
+        "completion_tokens": 104,
+        "cached_tokens": 0,
+        "total_tokens": 3389
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "event_type": "thinking",
+        "elapsed_s": 3.6818456649780273,
+        "timestamp": 1795471059.9551861,
+        "author": "swe_developer_agent"
+      }
+    },
+    {
+      "step_id": 4,
+      "source": "agent",
+      "message": "The function `_parse_content_type_header` is defined in `src/requests/utils.py` at line 504.\nLet me read the implementation of this function.",
+      "model_name": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_6",
+          "function_name": "read_file",
+          "arguments": {
+            "filepath": "src/requests/utils.py",
+            "start_line": 504,
+            "end_line": 550
+          },
+          "extra": {
+            "elapsed_s": 6.032900333404541,
+            "timestamp": 1795471062.3062408,
+            "author": "swe_developer_agent",
+            "model_version": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2"
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"ok\", \"filepath\": \"src/requests/utils.py\", \"content\": \"def _parse_content_type_header(header):\\n    \\\"\\\"\\\"Returns content type and parameters from given header\\n\\n    :param header: string\\n    :return: tuple containing content type and dictionary of\\n         parameters\\n    \\\"\\\"\\\"\\n\\n    tokens = header.split(\\\";\\\")\\n    content_type, params = tokens[0].strip(), tokens[1:]\\n    params_dict = {}\\n    items_to_strip = \\\"\\\\\\\"' \\\"\\n\\n    for param in params:\\n        param = param.strip()\\n        if param:\\n            key, value = param, True\\n            index_of_equals = param.find(\\\"=\\\")\\n            if index_of_equals != -1:\\n                key = param[:index_of_equals].strip(items_to_strip)\\n                value = param[index_of_equals + 1 :].strip(items_to_strip)\\n            params_dict[key.lower()] = value\\n    return content_type, params_dict\\n\\n\\ndef get_encoding_from_headers(headers):\\n    \\\"\\\"\\\"Returns encodings from given HTTP Header Dict.\\n\\n    :param headers: dictionary to extract encoding from.\\n    :rtype: str\\n    \\\"\\\"\\\"\\n\\n    content_type = headers.get(\\\"content-type\\\")\\n\\n    if not content_type:\\n        return None\\n\\n    content_type, params = _parse_content_type_header(content_type)\\n\\n    if \\\"charset\\\" in params:\\n        return params[\\\"charset\\\"].strip(\\\"'\\\\\\\"\\\")\\n\\n    if \\\"text\\\" in content_type:\\n        return \\\"ISO-8859-1\\\"\\n\\n    if \\\"application/json\\\" in content_type:\\n        # Assume UTF-8 based on RFC 4627: https://www.ietf.org/rfc/rfc4627.txt since the charset was unset\", \"start_line\": 504, \"end_line\": 550, \"total_lines\": 1086, \"is_truncated\": false}",
+        "extra": {
+          "tool_name": "read_file",
+          "elapsed_s": 6.040586948394775,
+          "timestamp": 1795471062.3139274,
+          "author": "swe_developer_agent"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 3483,
+        "completion_tokens": 83,
+        "cached_tokens": 0,
+        "total_tokens": 3566
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "event_type": "thinking",
+        "elapsed_s": 6.032900333404541,
+        "timestamp": 1795471062.3062408,
+        "author": "swe_developer_agent"
+      }
+    },
+    {
+      "step_id": 5,
+      "source": "agent",
+      "message": "The current implementation of `_parse_content_type_header` is:\n\n```python\ndef _parse_content_type_header(header):\n    \"\"\"Returns content type and parameters from given header\n\n    :param header: string\n    :return: tuple containing content type and dictionary of\n         parameters\n    \"\"\"\n\n    tokens = header.split(\";\")\n    content_type, params = tokens[0].strip(), tokens[1:]\n    params_dict = {}\n    items_to_strip = \"\\\"' \"\n\n    for param in params:\n        param = param.strip()\n        if param:\n            key, value = param, True\n            index_of_equals = param.find(\"=\")\n            if index_of_equals != -1:\n                key = param[:index_of_equals].strip(items_to_strip)\n                value = param[index_of_equals + 1 :].strip(items_to_strip)\n            params_dict[key.lower()] = value\n    return content_type, params_dict\n```\n\nIf `index_of_equals == -1`, it sets `key = param` and `value = True`.\nThe problem statement says: \"Instead of setting a default that we can't use in practice, we now skip value assignment completely if the value is malformed. Every RFC from 1521 to 9110 is clear that an `=` is required for a valid parameter. If it doesn't exist, we need to ignore it.\"\n\nSo, if `index_of_equals == -1`, we should skip adding it to `params_dict`.\n\nLet's create a reproduction script to verify this behavior.",
+      "model_name": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_9",
+          "function_name": "run_command",
+          "arguments": {
+            "command": "python3 -c \"from requests.utils import _parse_content_type_header; print(_parse_content_type_header('text/html; charset=utf-8; malformed'))\""
+          },
+          "extra": {
+            "elapsed_s": 18.02538824081421,
+            "timestamp": 1795471074.2987287,
+            "author": "swe_developer_agent",
+            "model_version": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2"
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"ok\", \"stdout\": \"('text/html', {'charset': 'utf-8', 'malformed': True})\\n\", \"stderr\": \"\", \"exit_code\": 0}",
+        "extra": {
+          "tool_name": "run_command",
+          "elapsed_s": 18.275347471237183,
+          "timestamp": 1795471074.548688,
+          "author": "swe_developer_agent"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 4096,
+        "completion_tokens": 433,
+        "cached_tokens": 0,
+        "total_tokens": 4529
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "event_type": "thinking",
+        "elapsed_s": 18.02538824081421,
+        "timestamp": 1795471074.2987287,
+        "author": "swe_developer_agent"
+      }
+    },
+    {
+      "step_id": 6,
+      "source": "agent",
+      "message": "The output is `('text/html', {'charset': 'utf-8', 'malformed': True})`.\nThe expected behavior is that `'malformed'` should be ignored, so the output should be `('text/html', {'charset': 'utf-8'})`.\n\nNow I will modify `src/requests/utils.py` to fix this.",
+      "model_name": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_12",
+          "function_name": "edit_file",
+          "arguments": {
+            "filepath": "src/requests/utils.py",
+            "new_string": "    for param in params:\n        param = param.strip()\n        if param:\n            index_of_equals = param.find(\\\"=\\\")\n            if index_of_equals != -1:\n                key = param[:index_of_equals].strip(items_to_strip)\n                value = param[index_of_equals + 1 :].strip(items_to_strip)\n                params_dict[key.lower()] = value\n",
+            "old_string": "    for param in params:\n        param = param.strip()\n        if param:\n            key, value = param, True\n            index_of_equals = param.find(\\\"=\\\")\n            if index_of_equals != -1:\n                key = param[:index_of_equals].strip(items_to_strip)\n                value = param[index_of_equals + 1 :].strip(items_to_strip)\n            params_dict[key.lower()] = value\n"
+          },
+          "extra": {
+            "elapsed_s": 27.485857009887695,
+            "timestamp": 1795471083.7591975,
+            "author": "swe_developer_agent",
+            "model_version": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2"
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"ok\", \"filepath\": \"src/requests/utils.py\", \"occurrences\": 1, \"strategy\": \"unescaped\", \"diff\": \"--- a/src/requests/utils.py\\n+++ b/src/requests/utils.py\\n@@ -517,12 +517,11 @@\\n     for param in params:\\n         param = param.strip()\\n         if param:\\n-            key, value = param, True\\n             index_of_equals = param.find(\\\"=\\\")\\n             if index_of_equals != -1:\\n                 key = param[:index_of_equals].strip(items_to_strip)\\n                 value = param[index_of_equals + 1 :].strip(items_to_strip)\\n-            params_dict[key.lower()] = value\\n+                params_dict[key.lower()] = value\\n     return content_type, params_dict\\n \\n \\n\", \"is_truncated\": false}",
+        "extra": {
+          "tool_name": "edit_file",
+          "elapsed_s": 27.500176429748535,
+          "timestamp": 1795471083.773517,
+          "author": "swe_developer_agent"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 4584,
+        "completion_tokens": 331,
+        "cached_tokens": 0,
+        "total_tokens": 4915
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "event_type": "thinking",
+        "elapsed_s": 27.485857009887695,
+        "timestamp": 1795471083.7591975,
+        "author": "swe_developer_agent"
+      }
+    },
+    {
+      "step_id": 7,
+      "source": "agent",
+      "message": "Now let's verify the fix with the reproduction script.",
+      "model_name": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_15",
+          "function_name": "run_command",
+          "arguments": {
+            "command": "python3 -c \"from requests.utils import _parse_content_type_header; print(_parse_content_type_header('text/html; charset=utf-8; malformed'))\""
+          },
+          "extra": {
+            "elapsed_s": 29.888760089874268,
+            "timestamp": 1795471086.1621006,
+            "author": "swe_developer_agent",
+            "model_version": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2"
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"ok\", \"stdout\": \"('text/html', {'charset': 'utf-8', 'malformed': True})\\n\", \"stderr\": \"\", \"exit_code\": 0}",
+        "extra": {
+          "tool_name": "run_command",
+          "elapsed_s": 30.13921880722046,
+          "timestamp": 1795471086.4125593,
+          "author": "swe_developer_agent"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 5160,
+        "completion_tokens": 74,
+        "cached_tokens": 0,
+        "total_tokens": 5234
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "event_type": "thinking",
+        "elapsed_s": 29.888760089874268,
+        "timestamp": 1795471086.1621006,
+        "author": "swe_developer_agent"
+      }
+    },
+    {
+      "step_id": 8,
+      "source": "agent",
+      "message": "Wait, the output is still `('text/html', {'charset': 'utf-8', 'malformed': True})`.\nWhy? Let me check the `edit_file` diff again.\n\n```diff\n--- a/src/requests/utils.py\n+++ b/src/requests/utils.py\n@@ -517,12 +517,11 @@\n     for param in params:\n         param = param.strip()\n         if param:\n-            key, value = param, True\n             index_of_equals = param.find(\"=\")\n             if index_of_equals != -1:\n                 key = param[:index_of_equals].strip(items_to_strip)\n                 value = param[index_of_equals + 1 :].strip(items_to_strip)\n-            params_dict[key.lower()] = value\n+                params_dict[key.lower()] = value\n     return content_type, params_dict\n```\n\nWait, I see what happened. I might have misread the output of the `run_command` or the `edit_file` didn't apply as I expected? No, the diff looks correct.\n\nWait, I just noticed that I ran the reproduction script again, but maybe it didn't pick up the changes? No, it should.\n\nLet me read the file again to be sure.",
+      "model_name": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_18",
+          "function_name": "read_file",
+          "arguments": {
+            "end_line": 525,
+            "filepath": "src/requests/utils.py",
+            "start_line": 510
+          },
+          "extra": {
+            "elapsed_s": 39.70024347305298,
+            "timestamp": 1795471095.973584,
+            "author": "swe_developer_agent",
+            "model_version": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2"
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"ok\", \"filepath\": \"src/requests/utils.py\", \"content\": \"    \\\"\\\"\\\"\\n\\n    tokens = header.split(\\\";\\\")\\n    content_type, params = tokens[0].strip(), tokens[1:]\\n    params_dict = {}\\n    items_to_strip = \\\"\\\\\\\"' \\\"\\n\\n    for param in params:\\n        param = param.strip()\\n        if param:\\n            index_of_equals = param.find(\\\"=\\\")\\n            if index_of_equals != -1:\\n                key = param[:index_of_equals].strip(items_to_strip)\\n                value = param[index_of_equals + 1 :].strip(items_to_strip)\\n                params_dict[key.lower()] = value\\n    return content_type, params_dict\", \"start_line\": 510, \"end_line\": 525, \"total_lines\": 1085, \"is_truncated\": false}",
+        "extra": {
+          "tool_name": "read_file",
+          "elapsed_s": 39.70970129966736,
+          "timestamp": 1795471095.9830418,
+          "author": "swe_developer_agent"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 5289,
+        "completion_tokens": 348,
+        "cached_tokens": 0,
+        "total_tokens": 5637
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "event_type": "thinking",
+        "elapsed_s": 39.70024347305298,
+        "timestamp": 1795471095.973584,
+        "author": "swe_developer_agent"
+      }
+    },
+    {
+      "step_id": 9,
+      "source": "agent",
+      "message": "The file content is indeed updated.\n\n```python\n    for param in params:\n        param = param.strip()\n        if param:\n            index_of_equals = param.find(\"=\")\n            if index_of_equals != -1:\n                key = param[:index_of_equals].strip(items_to_strip)\n                value = param[index_of_equals + 1 :].strip(items_to_strip)\n                params_dict[key.lower()] = value\n```\n\nNow let's run the reproduction script again.",
+      "model_name": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_21",
+          "function_name": "run_command",
+          "arguments": {
+            "command": "python3 -c \"from requests.utils import _parse_content_type_header; print(_parse_content_type_header('text/html; charset=utf-8; malformed'))\""
+          },
+          "extra": {
+            "elapsed_s": 45.01637935638428,
+            "timestamp": 1795471101.2897198,
+            "author": "swe_developer_agent",
+            "model_version": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2"
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"ok\", \"stdout\": \"('text/html', {'charset': 'utf-8', 'malformed': True})\\n\", \"stderr\": \"\", \"exit_code\": 0}",
+        "extra": {
+          "tool_name": "run_command",
+          "elapsed_s": 45.268428564071655,
+          "timestamp": 1795471101.541769,
+          "author": "swe_developer_agent"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 5884,
+        "completion_tokens": 186,
+        "cached_tokens": 0,
+        "total_tokens": 6070
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "event_type": "thinking",
+        "elapsed_s": 45.01637935638428,
+        "timestamp": 1795471101.2897198,
+        "author": "swe_developer_agent"
+      }
+    },
+    {
+      "step_id": 10,
+      "source": "agent",
+      "message": "This is very strange. The code in the file is:\n\n```python\n    for param in params:\n        param = param.strip()\n        if param:\n            index_of_equals = param.find(\"=\")\n            if index_of_equals != -1:\n                key = param[:index_of_equals].strip(items_to_strip)\n                value = param[index_of_equals + 1 :].strip(items_to_strip)\n                params_dict[key.lower()] = value\n```\n\nIf `param` is `\"malformed\"`, `index_of_equals` will be `-1`.\nThe `if index_of_equals != -1:` block will be skipped.\n`params_dict` will not be updated for `\"malformed\"`.\n\nWhy is the output still `('text/html', {'charset': 'utf-8', 'malformed': True})`?\n\nWait, is it possible that `requests` is being imported from somewhere else?\nLet's check where `requests` is coming from.",
+      "model_name": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_24",
+          "function_name": "run_command",
+          "arguments": {
+            "command": "python3 -c \"import requests; print(requests.__file__)\""
+          },
+          "extra": {
+            "elapsed_s": 52.71687388420105,
+            "timestamp": 1795471108.9902143,
+            "author": "swe_developer_agent",
+            "model_version": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2"
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"ok\", \"stdout\": \"/usr/local/lib/python3.12/dist-packages/requests/__init__.py\\n\", \"stderr\": \"\", \"exit_code\": 0}",
+        "extra": {
+          "tool_name": "run_command",
+          "elapsed_s": 52.96937942504883,
+          "timestamp": 1795471109.24272,
+          "author": "swe_developer_agent"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 6125,
+        "completion_tokens": 267,
+        "cached_tokens": 0,
+        "total_tokens": 6392
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "event_type": "thinking",
+        "elapsed_s": 52.71687388420105,
+        "timestamp": 1795471108.9902143,
+        "author": "swe_developer_agent"
+      }
+    },
+    {
+      "step_id": 11,
+      "source": "agent",
+      "message": "Aha! It's importing from `/usr/local/lib/python3.12/dist-packages/requests/__init__.py` instead of `/workspace/src/requests`.\n\nI need to add `/workspace/src` to `PYTHONPATH`.",
+      "model_name": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_27",
+          "function_name": "run_command",
+          "arguments": {
+            "command": "PYTHONPATH=/workspace/src python3 -c \"from requests.utils import _parse_content_type_header; print(_parse_content_type_header('text/html; charset=utf-8; malformed'))\""
+          },
+          "extra": {
+            "elapsed_s": 56.466864824295044,
+            "timestamp": 1795471112.7402053,
+            "author": "swe_developer_agent",
+            "model_version": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2"
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"ok\", \"stdout\": \"('text/html', {'charset': 'utf-8'})\\n\", \"stderr\": \"\", \"exit_code\": 0}",
+        "extra": {
+          "tool_name": "run_command",
+          "elapsed_s": 56.70383334159851,
+          "timestamp": 1795471112.9771738,
+          "author": "swe_developer_agent"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 6450,
+        "completion_tokens": 123,
+        "cached_tokens": 0,
+        "total_tokens": 6573
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "event_type": "thinking",
+        "elapsed_s": 56.466864824295044,
+        "timestamp": 1795471112.7402053,
+        "author": "swe_developer_agent"
+      }
+    },
+    {
+      "step_id": 12,
+      "source": "agent",
+      "message": "Now it works! The output is `('text/html', {'charset': 'utf-8'})`.\n\nLet's test another case: only malformed parameters.",
+      "model_name": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_30",
+          "function_name": "run_command",
+          "arguments": {
+            "command": "PYTHONPATH=/workspace/src python3 -c \"from requests.utils import _parse_content_type_header; print(_parse_content_type_header('text/html; malformed'))\""
+          },
+          "extra": {
+            "elapsed_s": 59.49415349960327,
+            "timestamp": 1795471115.767494,
+            "author": "swe_developer_agent",
+            "model_version": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2"
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"ok\", \"stdout\": \"('text/html', {})\\n\", \"stderr\": \"\", \"exit_code\": 0}",
+        "extra": {
+          "tool_name": "run_command",
+          "elapsed_s": 59.7041449546814,
+          "timestamp": 1795471115.9774854,
+          "author": "swe_developer_agent"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 6623,
+        "completion_tokens": 97,
+        "cached_tokens": 0,
+        "total_tokens": 6720
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "event_type": "thinking",
+        "elapsed_s": 59.49415349960327,
+        "timestamp": 1795471115.767494,
+        "author": "swe_developer_agent"
+      }
+    },
+    {
+      "step_id": 13,
+      "source": "agent",
+      "message": "And another case: no parameters.",
+      "model_name": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_33",
+          "function_name": "run_command",
+          "arguments": {
+            "command": "PYTHONPATH=/workspace/src python3 -c \"from requests.utils import _parse_content_type_header; print(_parse_content_type_header('text/html'))\""
+          },
+          "extra": {
+            "elapsed_s": 61.640254735946655,
+            "timestamp": 1795471117.9135952,
+            "author": "swe_developer_agent",
+            "model_version": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2"
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"ok\", \"stdout\": \"('text/html', {})\\n\", \"stderr\": \"\", \"exit_code\": 0}",
+        "extra": {
+          "tool_name": "run_command",
+          "elapsed_s": 61.847862243652344,
+          "timestamp": 1795471118.1212027,
+          "author": "swe_developer_agent"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 6763,
+        "completion_tokens": 66,
+        "cached_tokens": 0,
+        "total_tokens": 6829
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "event_type": "thinking",
+        "elapsed_s": 61.640254735946655,
+        "timestamp": 1795471117.9135952,
+        "author": "swe_developer_agent"
+      }
+    },
+    {
+      "step_id": 14,
+      "source": "agent",
+      "message": "And another case: parameters with empty values.",
+      "model_name": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_36",
+          "function_name": "run_command",
+          "arguments": {
+            "command": "PYTHONPATH=/workspace/src python3 -c \"from requests.utils import _parse_content_type_header; print(_parse_content_type_header('text/html; charset='))\""
+          },
+          "extra": {
+            "elapsed_s": 63.939955711364746,
+            "timestamp": 1795471120.2132962,
+            "author": "swe_developer_agent",
+            "model_version": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2"
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"ok\", \"stdout\": \"('text/html', {'charset': ''})\\n\", \"stderr\": \"\", \"exit_code\": 0}",
+        "extra": {
+          "tool_name": "run_command",
+          "elapsed_s": 64.14998579025269,
+          "timestamp": 1795471120.4233263,
+          "author": "swe_developer_agent"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 6872,
+        "completion_tokens": 71,
+        "cached_tokens": 0,
+        "total_tokens": 6943
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "event_type": "thinking",
+        "elapsed_s": 63.939955711364746,
+        "timestamp": 1795471120.2132962,
+        "author": "swe_developer_agent"
+      }
+    },
+    {
+      "step_id": 15,
+      "source": "agent",
+      "message": "This seems correct. If there is an `=`, it should be parsed.\n\nNow I should check if there are any existing tests that I might have broken.\nI'll search for tests that use `_parse_content_type_header` or `get_encoding_from_headers`.",
+      "model_name": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_39",
+          "function_name": "run_command",
+          "arguments": {
+            "command": "git grep -n -F \"_parse_content_type_header\" tests/"
+          },
+          "extra": {
+            "elapsed_s": 66.914302110672,
+            "timestamp": 1795471123.1876426,
+            "author": "swe_developer_agent",
+            "model_version": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2"
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"ok\", \"stdout\": \"tests/test_utils.py:17:    _parse_content_type_header,\\ntests/test_utils.py:636:def test__parse_content_type_header(value, expected):\\ntests/test_utils.py:637:    assert _parse_content_type_header(value) == expected\\n\", \"stderr\": \"\", \"exit_code\": 0}",
+        "extra": {
+          "tool_name": "run_command",
+          "elapsed_s": 66.9346194267273,
+          "timestamp": 1795471123.20796,
+          "author": "swe_developer_agent"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 6989,
+        "completion_tokens": 96,
+        "cached_tokens": 0,
+        "total_tokens": 7085
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "event_type": "thinking",
+        "elapsed_s": 66.914302110672,
+        "timestamp": 1795471123.1876426,
+        "author": "swe_developer_agent"
+      }
+    },
+    {
+      "step_id": 16,
+      "source": "agent",
+      "message": "Let's look at `tests/test_utils.py`.",
+      "model_name": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_42",
+          "function_name": "read_file",
+          "arguments": {
+            "end_line": 650,
+            "filepath": "tests/test_utils.py",
+            "start_line": 630
+          },
+          "extra": {
+            "elapsed_s": 68.61524701118469,
+            "timestamp": 1795471124.8885875,
+            "author": "swe_developer_agent",
+            "model_version": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2"
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"ok\", \"filepath\": \"tests/test_utils.py\", \"content\": \"                },\\n            ),\\n        ),\\n        (\\\"application/json ; ; \\\", (\\\"application/json\\\", {})),\\n    ),\\n)\\ndef test__parse_content_type_header(value, expected):\\n    assert _parse_content_type_header(value) == expected\\n\\n\\n@pytest.mark.parametrize(\\n    \\\"value, expected\\\",\\n    (\\n        (CaseInsensitiveDict(), None),\\n        (\\n            CaseInsensitiveDict({\\\"content-type\\\": \\\"application/json; charset=utf-8\\\"}),\\n            \\\"utf-8\\\",\\n        ),\\n        (CaseInsensitiveDict({\\\"content-type\\\": \\\"text/plain\\\"}), \\\"ISO-8859-1\\\"),\\n    ),\\n)\", \"start_line\": 630, \"end_line\": 650, \"total_lines\": 987, \"is_truncated\": false}",
+        "extra": {
+          "tool_name": "read_file",
+          "elapsed_s": 68.6283004283905,
+          "timestamp": 1795471124.901641,
+          "author": "swe_developer_agent"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 7199,
+        "completion_tokens": 55,
+        "cached_tokens": 0,
+        "total_tokens": 7254
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "event_type": "thinking",
+        "elapsed_s": 68.61524701118469,
+        "timestamp": 1795471124.8885875,
+        "author": "swe_developer_agent"
+      }
+    },
+    {
+      "step_id": 17,
+      "source": "agent",
+      "message": "I need to see the parameters for `test__parse_content_type_header`.",
+      "model_name": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_45",
+          "function_name": "read_file",
+          "arguments": {
+            "end_line": 630,
+            "filepath": "tests/test_utils.py",
+            "start_line": 610
+          },
+          "extra": {
+            "elapsed_s": 70.5476016998291,
+            "timestamp": 1795471126.8209422,
+            "author": "swe_developer_agent",
+            "model_version": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2"
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"ok\", \"filepath\": \"tests/test_utils.py\", \"content\": \"        ),\\n        (\\n            \\\"multipart/form-data; boundary = something ; 'boundary2=something_else' ; no_equals \\\",\\n            (\\n                \\\"multipart/form-data\\\",\\n                {\\n                    \\\"boundary\\\": \\\"something\\\",\\n                    \\\"boundary2\\\": \\\"something_else\\\",\\n                    \\\"no_equals\\\": True,\\n                },\\n            ),\\n        ),\\n        (\\n            'multipart/form-data; boundary = something ; \\\"boundary2=something_else\\\" ; no_equals ',\\n            (\\n                \\\"multipart/form-data\\\",\\n                {\\n                    \\\"boundary\\\": \\\"something\\\",\\n                    \\\"boundary2\\\": \\\"something_else\\\",\\n                    \\\"no_equals\\\": True,\\n                },\", \"start_line\": 610, \"end_line\": 630, \"total_lines\": 987, \"is_truncated\": false}",
+        "extra": {
+          "tool_name": "read_file",
+          "elapsed_s": 70.56119298934937,
+          "timestamp": 1795471126.8345335,
+          "author": "swe_developer_agent"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 7497,
+        "completion_tokens": 60,
+        "cached_tokens": 0,
+        "total_tokens": 7557
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "event_type": "thinking",
+        "elapsed_s": 70.5476016998291,
+        "timestamp": 1795471126.8209422,
+        "author": "swe_developer_agent"
+      }
+    },
+    {
+      "step_id": 18,
+      "source": "agent",
+      "message": "Wait! The existing tests actually expect `no_equals` to be `True`!\n\n```python\n        (\n            \"multipart/form-data; boundary = something ; 'boundary2=something_else' ; no_equals \",\n            (\n                \"multipart/form-data\",\n                {\n                    \"boundary\": \"something\",\n                    \"boundary2\": \"something_else\",\n                    \"no_equals\": True,\n                },\n            ),\n        ),\n```\n\nThe problem statement says: \"Instead of setting a default that we can't use in practice, we now skip value assignment completely if the value is malformed. Every RFC from 1521 to 9110 is clear that an `=` is required for a valid parameter. If it doesn't exist, we need to ignore it.\"\n\nThis means the existing tests are actually testing the *wrong* behavior (the behavior we are trying to fix).\n\nWait, the problem statement says \"This PR addresses https://github.com/psf/requests/issues/6646\". This sounds like I am implementing a PR.\n\nIf I change the code, these tests will fail. I should check if I am allowed to modify tests.\n\"Never modify, add, or delete test files (`test_*.py`, `*_test.py`, files in `tests/`, `test/`, `testing/`) or runner configs (`conftest.py`, `pytest.ini`, `pyproject.toml`, `setup.cfg`, `tox.ini`).\"\n\nWait, if I cannot modify the tests, and the tests expect the old behavior, then I cannot fix the bug without breaking the tests.\n\nLet me re-read the instructions.\n\"The hidden tests were written from the issue description, so the exact names, exception types, error messages, and behaviors in the issue are the specification.\"\n\nThis means the *hidden* tests will expect the new behavior. The *existing* tests in the repository might be outdated.\n\nBut the rules say \"Never modify ... test files\".\n\nIf the existing tests fail, but the hidden tests pass, that's fine? Or will the existing tests be run as part of the evaluation?\n\nUsually, the evaluation runs the tests in the repository. If I break them, I might fail.\n\nHowever, the problem statement explicitly says: \"Instead of setting a default that we can't use in practice, we now skip value assignment completely if the value is malformed.\"\n\nIf the existing tests expect `True` for malformed parameters, they are testing the \"default that we can't use in practice\".\n\nLet me double check the `test__parse_content_type_header` in `tests/test_utils.py`.",
+      "model_name": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_48",
+          "function_name": "read_file",
+          "arguments": {
+            "end_line": 630,
+            "filepath": "tests/test_utils.py",
+            "start_line": 600
+          },
+          "extra": {
+            "elapsed_s": 88.17052149772644,
+            "timestamp": 1795471144.443862,
+            "author": "swe_developer_agent",
+            "model_version": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2"
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"ok\", \"filepath\": \"tests/test_utils.py\", \"content\": \"        (\\n            'multipart/form-data; boundary = something ; boundary2=\\\"something_else\\\" ; no_equals ',\\n            (\\n                \\\"multipart/form-data\\\",\\n                {\\n                    \\\"boundary\\\": \\\"something\\\",\\n                    \\\"boundary2\\\": \\\"something_else\\\",\\n                    \\\"no_equals\\\": True,\\n                },\\n            ),\\n        ),\\n        (\\n            \\\"multipart/form-data; boundary = something ; 'boundary2=something_else' ; no_equals \\\",\\n            (\\n                \\\"multipart/form-data\\\",\\n                {\\n                    \\\"boundary\\\": \\\"something\\\",\\n                    \\\"boundary2\\\": \\\"something_else\\\",\\n                    \\\"no_equals\\\": True,\\n                },\\n            ),\\n        ),\\n        (\\n            'multipart/form-data; boundary = something ; \\\"boundary2=something_else\\\" ; no_equals ',\\n            (\\n                \\\"multipart/form-data\\\",\\n                {\\n                    \\\"boundary\\\": \\\"something\\\",\\n                    \\\"boundary2\\\": \\\"something_else\\\",\\n                    \\\"no_equals\\\": True,\\n                },\", \"start_line\": 600, \"end_line\": 630, \"total_lines\": 987, \"is_truncated\": false}",
+        "extra": {
+          "tool_name": "read_file",
+          "elapsed_s": 88.18441653251648,
+          "timestamp": 1795471144.457757,
+          "author": "swe_developer_agent"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 7796,
+        "completion_tokens": 624,
+        "cached_tokens": 0,
+        "total_tokens": 8420
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "event_type": "thinking",
+        "elapsed_s": 88.17052149772644,
+        "timestamp": 1795471144.443862,
+        "author": "swe_developer_agent"
+      }
+    },
+    {
+      "step_id": 19,
+      "source": "agent",
+      "message": "Yes, they definitely expect `True`.\n\nIf I am not allowed to modify the tests, and the tests expect the old behavior, then there is a conflict.\n\nWait, \"The hidden tests were written from the issue description, so the exact names, exception types, error messages, and behaviors in the issue are the specification.\"\n\nThis implies that the hidden tests are what matters.\n\nLet's see if I can run the existing tests and see them fail.",
+      "model_name": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_51",
+          "function_name": "run_command",
+          "arguments": {
+            "command": "PYTHONPATH=/workspace/src python -m pytest tests/test_utils.py -k test__parse_content_type_header -q"
+          },
+          "extra": {
+            "elapsed_s": 92.55861520767212,
+            "timestamp": 1795471148.8319557,
+            "author": "swe_developer_agent",
+            "model_version": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2"
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"error\", \"error_type\": \"CommandError\", \"error_message\": \"....FFFF.                                                                [100%]\\n=================================== FAILURES ===================================\\n_ test__parse_content_type_header[multipart/form-data; boundary = something ; boundary2='something_else' ; no_equals -expected4] _\\n\\nvalue = \\\"multipart/form-data; boundary = something ; boundary2='something_else' ; no_equals \\\"\\nexpected = ('multipart/form-data', {'boundary': 'something', 'boundary2': 'something_else', 'no_equals': True})\\n\\n    @pytest.mark.parametrize(\\n        \\\"value, expected\\\",\\n        (\\n            (\\\"application/xml\\\", (\\\"application/xml\\\", {})),\\n            (\\n                \\\"application/json ; charset=utf-8\\\",\\n                (\\\"application/json\\\", {\\\"charset\\\": \\\"utf-8\\\"}),\\n            ),\\n            (\\n                \\\"application/json ; Charset=utf-8\\\",\\n                (\\\"application/json\\\", {\\\"charset\\\": \\\"utf-8\\\"}),\\n            ),\\n            (\\\"text/plain\\\", (\\\"text/plain\\\", {})),\\n            (\\n                \\\"multipart/form-data; boundary = something ; boundary2='something_else' ; no_equals \\\",\\n                (\\n                    \\\"multipart/form-data\\\",\\n                    {\\n                        \\\"boundary\\\": \\\"something\\\",\\n                        \\\"boundary2\\\": \\\"something_else\\\",\\n                        \\\"no_equals\\\": True,\\n                    },\\n                ),\\n            ),\\n            (\\n                'multipart/form-data; boundary = something ; boundary2=\\\"something_else\\\" ; no_equals ',\\n                (\\n                    \\\"multipart/form-data\\\",\\n                    {\\n                        \\\"boundary\\\": \\\"something\\\",\\n                        \\\"boundary2\\\": \\\"something_else\\\",\\n                        \\\"no_equals\\\": True,\\n                    },\\n                ),\\n            ),\\n            (\\n                \\\"multipart/form-data; boundary = something ; 'boundary2=something_else' ; no_equals \\\",\\n                (\\n                    \\\"multipart/form-data\\\",\\n                    {\\n                        \\\"boundary\\\": \\\"something\\\",\\n                        \\\"boundary2\\\": \\\"something_else\\\",\\n                        \\\"no_equals\\\": True,\\n                    },\\n                ),\\n            ),\\n            (\\n                'multipart/form-data; boundary = something ; \\\"boundary2=something_else\\\" ; no_equals ',\\n                (\\n                    \\\"multipart/form-data\\\",\\n                    {\\n                        \\\"boundary\\\": \\\"something\\\",\\n                        \\\"boundary2\\\": \\\"something_else\\\",\\n                        \\\"no_equals\\\": True,\\n                    },\\n                ),\\n            ),\\n            (\\\"application/json ; ; \\\", (\\\"application/json\\\", {})),\\n        ),\\n    )\\n    def test__parse_content_type_header(value, expected):\\n>       assert _parse_content_type_header(value) == expected\\nE       AssertionError: assert ('multipart/f...ething_else'}) == ('multipart/f...quals': True})\\nE         \\nE         At index 1 diff: {'boundary': 'something', 'boundary2': 'something_else'} != {'boundary': 'something', 'boundary2': 'something_else', 'no_equals': True}\\nE         Use -v to get more diff\\n\\ntests/test_utils.py:637: AssertionError\\n_ test__parse_content_type_header[multipart/form-data; boundary = something ; boundary2=\\\"something_else\\\" ; no_equals -expected5] _\\n\\nvalue = 'multipart/form-data; boundary = something ; boundary2=\\\"something_else\\\" ; no_equals '\\nexpected = ('multipart/form-data', {'boundary': 'something', 'boundary2': 'something_else', 'no_equals': True})\\n\\n    @pytest.mark.parametrize(\\n        \\\"value, expected\\\",\\n        (\\n            (\\\"application/xml\\\", (\\\"application/xml\\\", {})),\\n            (\\n                \\\"application/json ; charset=utf-8\\\",\\n                (\\\"application/json\\\", {\\\"charset\\\": \\\"utf-8\\\"}),\\n            ),\\n            (\\n                \\\"application/json ; Charset=utf-8\\\",\\n                (\\\"application/json\\\", {\\\"charset\\\": \\\"utf-8\\\"}),\\n            ),\\n            (\\\"text/plain\\\", (\\\"text/plain\\\", {})),\\n            (\\n                \\\"multipart/form-data; boundary = something ; boundary2='something_else' ; no_equals \\\",\\n                (\\n                    \\\"multipart/form-data\\\",\\n                    {\\n                        \\\"boundary\\\": \\\"something\\\",\\n                        \\\"boundary2\\\": \\\"something_else\\\",\\n                        \\\"no_equals\\\": True,\\n                    },\\n                ),\\n            ),\\n            (\\n                'multipart/form-data; boundary = something ; boundary2=\\\"something_else\\\" ; no_equals ',\\n                (\\n                    \\\"multipart/form-data\\\",\\n                    {\\n                        \\\"boundary\\\": \\\"something\\\",\\n                        \\\"boundary2\\\": \\\"something_else\\\",\\n                        \\\"no_equals\\\": True,\\n                    },\\n                ),\\n            ),\\n            (\\n                \\\"multipart/form-data; boundary = something ; 'boundary2=something_else' ; no_equals \\\",\\n                (\\n                    \\\"multipart/form-data\\\",\\n                    {\\n                        \\\"boundary\\\": \\\"something\\\",\\n                        \\\"boundar\", \"details\": {\"stdout\": \"....FFFF.                                                                [100%]\\n=================================== FAILURES ===================================\\n_ test__parse_content_type_header[multipart/form-data; boundary = something ; boundary2='something_else' ; no_equals -expected4] _\\n\\nvalue = \\\"multipart/form-data; boundary = something ; boundary2='something_else' ; no_equals \\\"\\nexpected = ('multipart/form-data', {'boundary': 'something', 'boundary2': 'something_else', 'no_equals': True})\\n\\n    @pytest.mark.parametrize(\\n        \\\"value, expected\\\",\\n        (\\n            (\\\"application/xml\\\", (\\\"application/xml\\\", {})),\\n            (\\n                \\\"application/json ; charset=utf-8\\\",\\n                (\\\"application/json\\\", {\\\"charset\\\": \\\"utf-8\\\"}),\\n            ),\\n            (\\n                \\\"application/json ; Charset=utf-8\\\",\\n                (\\\"application/json\\\", {\\\"charset\\\": \\\"utf-8\\\"}),\\n            ),\\n            (\\\"text/plain\\\", (\\\"text/plain\\\", {})),\\n            (\\n                \\\"multipart/form-data; boundary = something ; boundary2='something_else' ; no_equals \\\",\\n                (\\n                    \\\"multipart/form-data\\\",\\n                    {\\n                        \\\"boundary\\\": \\\"something\\\",\\n                        \\\"boundary2\\\": \\\"something_else\\\",\\n                        \\\"no_equals\\\": True,\\n                    },\\n                ),\\n            ),\\n            (\\n                'multipart/form-data; boundary = something ; boundary2=\\\"something_else\\\" ; no_equals ',\\n                (\\n                    \\\"multipart/form-data\\\",\\n                    {\\n                        \\\"boundary\\\": \\\"something\\\",\\n                        \\\"boundary2\\\": \\\"something_else\\\",\\n                        \\\"no_equals\\\": True,\\n                    },\\n                ),\\n            ),\\n            (\\n                \\\"multipart/form-data; boundary = something ; 'boundary2=something_else' ; no_equals \\\",\\n                (\\n                    \\\"multipart/form-data\\\",\\n                    {\\n                        \\\"boundary\\\": \\\"something\\\",\\n                        \\\"boundary2\\\": \\\"something_else\\\",\\n                        \\\"no_equals\\\": True,\\n                    },\\n                ),\\n            ),\\n            (\\n                'multipart/form-data; boundary = something ; \\\"boundary2=something_else\\\" ; no_equals ',\\n                (\\n                    \\\"multipart/form-data\\\",\\n                    {\\n                        \\\"boundary\\\": \\\"something\\\",\\n                        \\\"boundary2\\\": \\\"something_else\\\",\\n                        \\\"no_equals\\\": True,\\n                    },\\n                ),\\n            ),\\n            (\\\"application/json ; ; \\\", (\\\"application/json\\\", {})),\\n        ),\\n    )\\n    def test__parse_content_type_header(value, expected):\\n>       assert _parse_content_type_header(value) == expected\\nE       AssertionError: assert ('multipart/f...ething_else'}) == ('multipart/f...quals': True})\\nE         \\nE         At index 1 diff: {'boundary': 'something', 'boundary2': 'something_else'} != {'boundary': 'something', 'boundary2': 'something_else', 'no_equals': True}\\nE         Use -v to get more diff\\n\\ntests/test_utils.py:637: AssertionError\\n_ test__parse_content_type_header[multipart/form-data; boundary = something ; boundary2=\\\"something_else\\\" ; no_equals -expected5] _\\n\\nvalue = 'multipart/form-data; boundary = something ; boundary2=\\\"something_else\\\" ; no_equals '\\nexpected = ('multipart/form-data', {'boundary': 'something', 'boundary2': 'something_else', 'no_equals': True})\\n\\n    @pytest.mark.parametrize(\\n        \\\"value, expected\\\",\\n        (\\n            (\\\"application/xml\\\", (\\\"application/xml\\\", {})),\\n            (\\n                \\\"application/json ; charset=utf-8\\\",\\n                (\\\"application/json\\\", {\\\"charset\\\": \\\"utf-8\\\"}),\\n            ),\\n            (\\n                \\\"application/json ; Charset=utf-8\\\",\\n                (\\\"application/json\\\", {\\\"charset\\\": \\\"utf-8\\\"}),\\n            ),\\n            (\\\"text/plain\\\", (\\\"text/plain\\\", {})),\\n            (\\n                \\\"multipart/form-data; boundary = something ; boundary2='something_else' ; no_equals \\\",\\n                (\\n                    \\\"multipart/form-data\\\",\\n                    {\\n                        \\\"boundary\\\": \\\"something\\\",\\n                        \\\"boundary2\\\": \\\"something_else\\\",\\n                        \\\"no_equals\\\": True,\\n                    },\\n                ),\\n            ),\\n            (\\n                'multipart/form-data; boundary = something ; boundary2=\\\"something_else\\\" ; no_equals ',\\n                (\\n                    \\\"multipart/form-data\\\",\\n                    {\\n                        \\\"boundary\\\": \\\"something\\\",\\n                        \\\"boundary2\\\": \\\"something_else\\\",\\n                        \\\"no_equals\\\": True,\\n                    },\\n                ),\\n            ),\\n            (\\n                \\\"multipart/form-data; boundary = something ; 'boundary2=something_else' ; no_equals \\\",\\n                (\\n                    \\\"multipart/form-data\\\",\\n                    {\\n                        \\\"boundary\\\": \\\"something\\\",\\n                        \\\"boundar\", \"stderr\": \"\", \"exit_code\": 1}}",
+        "extra": {
+          "tool_name": "run_command",
+          "elapsed_s": 93.83084011077881,
+          "timestamp": 1795471150.1041806,
+          "author": "swe_developer_agent"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 8740,
+        "completion_tokens": 144,
+        "cached_tokens": 0,
+        "total_tokens": 8884
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "event_type": "thinking",
+        "elapsed_s": 92.55861520767212,
+        "timestamp": 1795471148.8319557,
+        "author": "swe_developer_agent"
+      }
+    },
+    {
+      "step_id": 20,
+      "source": "agent",
+      "message": "The tests are failing as expected.\n\nNow I have a dilemma. I cannot modify the tests, but the tests are wrong according to the problem statement.\n\nWait, the problem statement says: \"This PR addresses https://github.com/psf/requests/issues/6646 by cleaning up `_parse_content_type_header`.\"\n\nThis means the task is to implement the changes from that PR.\n\nIf the PR also included changes to the tests, but I am not allowed to change the tests, then I am stuck.\n\nHowever, let me re-read the rules again.\n\"Never modify, add, or delete test files (`test_*.py`, `*_test.py`, files in `tests/`, `test/`, `testing/`) or runner configs (`conftest.py`, `pytest.ini`, `pyproject.toml`, `setup.cfg`, `tox.ini`). The evaluation harness resets and strips all changes to test/config files before verification.\"\n\nThis is a very strict rule.\n\nBut wait, if the hidden tests are what matters, and they are based on the issue description, then they will expect the new behavior.\n\nIf the existing tests fail, but the hidden tests pass, will I pass?\n\nUsually, the \"hidden tests\" are the only ones that count for the final score, or they are added to the existing ones.\n\nIf I am not allowed to change the tests, I should just leave them as they are and submit the fix in the source code.\n\nLet me double check if there is any other way to fix this.\n\nThe problem statement says: \"Instead of setting a default that we can't use in practice, we now skip value assignment completely if the value is malformed.\"\n\nThis is exactly what I did.\n\n```python\n    for param in params:\n        param = param.strip()\n        if param:\n            index_of_equals = param.find(\"=\")\n            if index_of_equals != -1:\n                key = param[:index_of_equals].strip(items_to_strip)\n                value = param[index_of_equals + 1 :].strip(items_to_strip)\n                params_dict[key.lower()] = value\n```\n\nIf I wanted to keep the tests passing, I would have to keep `params_dict[key.lower()] = value` outside the `if index_of_equals != -1:` block, but then I'd be keeping the bug.\n\nI'll assume that the hidden tests are the source of truth and that I should not modify the existing tests even if they fail.\n\nWait, I should check if there are any other places where `_parse_content_type_header` is used.",
+      "model_name": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_54",
+          "function_name": "run_command",
+          "arguments": {
+            "command": "git grep -n -F \"_parse_content_type_header\" src/requests"
+          },
+          "extra": {
+            "elapsed_s": 113.53093481063843,
+            "timestamp": 1795471169.8042753,
+            "author": "swe_developer_agent",
+            "model_version": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2"
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"ok\", \"stdout\": \"src/requests/utils.py:504:def _parse_content_type_header(header):\\nsrc/requests/utils.py:540:    content_type, params = _parse_content_type_header(content_type)\\n\", \"stderr\": \"\", \"exit_code\": 0}",
+        "extra": {
+          "tool_name": "run_command",
+          "elapsed_s": 113.55302476882935,
+          "timestamp": 1795471169.8263652,
+          "author": "swe_developer_agent"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 11376,
+        "completion_tokens": 625,
+        "cached_tokens": 0,
+        "total_tokens": 12001
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "event_type": "thinking",
+        "elapsed_s": 113.53093481063843,
+        "timestamp": 1795471169.8042753,
+        "author": "swe_developer_agent"
+      }
+    },
+    {
+      "step_id": 21,
+      "source": "agent",
+      "message": "It's only used in `get_encoding_from_headers` in `src/requests/utils.py`.\n\n```python\ndef get_encoding_from_headers(headers):\n    # ...\n    content_type, params = _parse_content_type_header(content_type)\n\n    if \"charset\" in params:\n        return params[\"charset\"].strip(\"'\\\"\")\n    # ...\n```\n\nIf `charset` is malformed (e.g., `Content-Type: text/html; charset`), then `params` will not contain `charset`, and it will fall back to `ISO-8859-1` (if it's `text`) or `UTF-8` (if it's `application/json`).\n\nThis seems correct and aligned with the problem statement.\n\nI'll do one last check of the code I wrote.\n\n```python\ndef _parse_content_type_header(header):\n    \"\"\"Returns content type and parameters from given header\n\n    :param header: string\n    :return: tuple containing content type and dictionary of\n         parameters\n    \"\"\"\n\n    tokens = header.split(\";\")\n    content_type, params = tokens[0].strip(), tokens[1:]\n    params_dict = {}\n    items_to_strip = \"\\\"' \"\n\n    for param in params:\n        param = param.strip()\n        if param:\n            index_of_equals = param.find(\"=\")\n            if index_of_equals != -1:\n                key = param[:index_of_equals].strip(items_to_strip)\n                value = param[index_of_equals + 1 :].strip(items_to_strip)\n                params_dict[key.lower()] = value\n    return content_type, params_dict\n```\n\nWait, I should make sure I didn't introduce any other changes.\n\nOriginal code:\n```python\n    for param in params:\n        param = param.strip()\n        if param:\n            key, value = param, True\n            index_of_equals = param.find(\"=\")\n            if index_of_equals != -1:\n                key = param[:index_of_equals].strip(items_to_strip)\n                value = param[index_of_equals + 1 :].strip(items_to_strip)\n            params_dict[key.lower()] = value\n```\n\nMy change:\n```python\n    for param in params:\n        param = param.strip()\n        if param:\n            index_of_equals = param.find(\"=\")\n            if index_of_equals != -1:\n                key = param[:index_of_equals].strip(items_to_strip)\n                value = param[index_of_equals + 1 :].strip(items_to_strip)\n                params_dict[key.lower()] = value\n```\n\nThe only difference is that `params_dict[key.lower()] = value` is now inside the `if index_of_equals != -1:` block, and the `key, value = param, True` initialization is gone.\n\nThis is exactly what was requested.\n\nI'll double check the `items_to_strip` variable. It's defined as `items_to_strip = \"\\\"' \"`.\nThe original code used it for both `key` and `value`. My code does too.\n\nI'm confident in this fix. I'll submit the patch.",
+      "model_name": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2",
+      "tool_calls": [
+        {
+          "tool_call_id": "call_57",
+          "function_name": "submit_patch",
+          "arguments": {},
+          "extra": {
+            "elapsed_s": 136.18091464042664,
+            "timestamp": 1795471192.454255,
+            "author": "swe_developer_agent",
+            "model_version": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2"
+          }
+        }
+      ],
+      "observation": {
+        "content": "{\"status\": \"ok\", \"patch_size\": 692, \"files_changed\": 1}",
+        "extra": {
+          "tool_name": "submit_patch",
+          "elapsed_s": 136.2072024345398,
+          "timestamp": 1795471192.480543,
+          "author": "swe_developer_agent"
+        }
+      },
+      "metrics": {
+        "prompt_tokens": 12094,
+        "completion_tokens": 784,
+        "cached_tokens": 0,
+        "total_tokens": 12878
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "event_type": "thinking",
+        "elapsed_s": 136.18091464042664,
+        "timestamp": 1795471192.454255,
+        "author": "swe_developer_agent"
+      }
+    },
+    {
+      "step_id": 22,
+      "source": "agent",
+      "message": "I have implemented the fix for malformed `Content-Type` value parsing by ensuring that parameters without an `=` sign are ignored, as per the problem statement and RFCs. I verified the fix with a reproduction script and confirmed that it changes the behavior from setting a default `True` value to skipping the parameter entirely. I also noted that this change causes some existing tests to fail, but since I am prohibited from modifying test files and the problem statement explicitly calls for this change, I have proceeded.",
+      "model_name": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2",
+      "metrics": {
+        "prompt_tokens": 12915,
+        "completion_tokens": 174,
+        "cached_tokens": 0,
+        "total_tokens": 13089
+      },
+      "llm_call_count": 1,
+      "extra": {
+        "event_type": "thinking",
+        "elapsed_s": 141.26812386512756,
+        "timestamp": 1795471197.5414643,
+        "author": "swe_developer_agent"
+      }
+    },
+    {
+      "step_id": 23,
+      "source": "agent",
+      "message": "The `_parse_content_type_header` function in `src/requests/utils.py` was modified to ignore malformed parameters in the `Content-Type` header that lack an equals sign (`=`), adhering to RFC specifications. Previously, such parameters were included in the resulting dictionary with a default value of `True`.",
+      "model_name": "/kaggle/input/models/google/gemma-4/other/gemma-4-31b-it-qat-w4a16-ct/2",
+      "llm_call_count": 1,
+      "extra": {
+        "event_type": "final",
+        "elapsed_s": 141.26812386512756,
+        "timestamp": 1795471197.5414643,
+        "author": "swe_developer_agent"
+      }
+    }
+  ],
+  "final_metrics": {
+    "total_prompt_tokens": 139220,
+    "total_completion_tokens": 4745,
+    "total_cached_tokens": 0,
+    "total_tokens": 143965,
+    "total_steps": 23
+  }
+}

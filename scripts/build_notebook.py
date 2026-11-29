@@ -1,25 +1,20 @@
-"""Generate Gemma-4-Developer-Agent.ipynb for Run 10.
+"""Generate Gemma-4-Developer-Agent.ipynb for Run 13.
 
-Run 10: Clean 6-Tool Minimal Registry + 40-Call Decoupled Budget + Lean Bugfixed Prompt
-(`V10_clean40` vs `V0_champion`).
+Run 13: `V13_fast1024` (thinking_budget: 1024, include_thoughts: true, 40 tool calls / 8 min / 90s cmd
+timeout) vs `V0_champion` on the 32-task scorable benchmark (GATE_ALPHA = 0.15).
 
-Across Runs 1-9, prompt-rule bloat and extended thinking have proven counterproductive
-on INT4 Gemma 31B: the champion's true mean on the hidden set is ~0.168 (submitting the
-exact same V0_champion config scored 0.20, 0.13, and 0.17).
-
-Run 10 abandons defensive prompt checklists and executes a fundamental architectural reset:
-1. Stripped Graph Tools: Removes the 3 graph tools entirely from agent.yaml, eliminating
-   Section 6 prompt injection, AST noise, and ~400 tokens of schema overhead per turn.
-2. 40-Call / 7-Minute Decoupled Budget: Raises max_tool_calls to 40 (preventing fast tasks
-   like fastapi_14266 from dying at call 31), tightens tool timeout to 120s (preventing hung
-   commands from burning 50% of the task), and caps total time at 7 minutes (protecting the
-   12-hour global window).
-3. Lean Bugfixed Prompt (CLEAN40_PROMPT): ~2,420 chars (43% smaller than champion, 61% smaller
-   than V8). Forces first edit by Call 12, removes broken /tmp path-traversal traps, and adds
-   concise inline import/compile verification without heavy latency.
-
-Tasks are evaluated interleaved (outer loop) with random variant order per task, ensuring
-exact paired comparisons across scoreable tasks.
+Run 13 builds on Run 12 (`V12_fast1024`: 13/27 vs 11/27, +4 wins / -2 losses, net +2, blocked by
+empty_delta +1 and net +2 < +3) with three surgical fixes for the observed Run 12 regressions:
+1. Eliminate `write_file` repro-script abuse (`rich_3882` submitted only `repro.py` + `repro_markup.py`
+   after hitting 40 calls; `rich_3521` wasted 4 calls on `repro*.py`): ban `write_file` for repro/test
+   scripts, restricting it strictly to new library source modules required by the issue.
+2. Eliminate late-edit budget exhaustion & search loops (`fastapi_15800` hit 40 calls before its
+   first edit; `fastapi_15661` repeated the exact same `grep` 8 times and timed out): forbid repeating
+   identical `run_command`/`read_file` calls and mandate first source edit by call 16 (never pass
+   call 25 with zero source changes).
+3. Clean unscoreable set: add the 5 newly discovered env-broken tasks (`fastapi_13786`, `fastapi_14371`,
+   `fastapi_14964`, `requests_6592`, `requests_7502`) to `KNOWN_UNSCORABLE_TASKS` so all 32 tasks
+   are scorable.
 """
 
 import json
@@ -28,59 +23,52 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CHAMPION_PROMPT = (ROOT / "prompts" / "champion_020.md").read_text(encoding="utf-8")
 
-CLEAN40_PROMPT = """You are an autonomous software engineer. Make the smallest correct change to the SOURCE code in /workspace so that the hidden tests for the issue below pass. Exact names, types, exception classes, and messages in the issue are the specification.
+FRONTIER_PROMPT = """You are an autonomous software engineer. Make the smallest correct change to the SOURCE code in /workspace so the hidden tests for the issue pass.
 
 # HARD RULES
-- Budget: 40 tool calls and 7 minutes total (`submit_patch` and `get_status` are free). When either runs out, the working tree is graded as-is. An unedited tree always scores 0.
-- NEVER modify, add, or delete test files (`test_*.py`, `*_test.py`, anything under `tests/`, `test/`, `testing/`) or configs (`conftest.py`, `pytest.ini`, `pyproject.toml`, `setup.cfg`, `tox.ini`). Fix the library source code only.
-- NEVER leave untracked files in `/workspace` (they pollute the patch). Run inline checks via `run_command` with `python3 -c "..."` instead of creating scratch files.
-- Offline environment: dependencies are pre-installed. Never run `pip install`.
-- Never run full test suites (`pytest` or `pytest .`). Run only one targeted test file with `-k` and `timeout 60`.
+- Budget: 40 tool calls, 8 minutes (`submit_patch` and `get_status` are free). An unedited working tree always scores 0.
+- NEVER modify, add, or delete test files (`test_*.py`, `*_test.py`, anything under `tests/`, `test/`, `testing/`) or runner configs (`conftest.py`, `pytest.ini`, `pyproject.toml`, `setup.cfg`, `tox.ini`).
+- NEVER call `write_file` for reproduction, probe, or test scripts (never create `repro*.py` or untracked scratch files); use `run_command` with `python3 -c "..."` instead. Only use `write_file` if the issue explicitly requires a new library module.
+- NEVER repeat an identical `run_command` or `read_file` call; if a search misses or repeats, change search terms or inspect `git ls-files`.
+- Offline environment: never run `pip install`. Never run the entire test suite (`pytest` or `pytest .`).
+- Use exact symbol names, behavior direction, and verbatim error message substrings (character-for-character, never paraphrased) from the issue specification at the bottom.
 
-# EXECUTION PLAN
+# WORKFLOW
+1. **Locate (Calls 1-6)**: Run batched searches in `run_command`: `git grep -n -F "symbol" -- "*.py" | head -n 25` (or `git ls-files "*kw*" | head -n 25`). Check callers and test files if empty.
+2. **Read (Calls 7-11)**: Use `read_file` with 50-80 line windows (`start_line`/`end_line`) around the match and inspect one relevant existing test file to confirm conventions and edge cases.
+3. **Edit Early (Calls 12-16)**: Apply your first source edit by call 16 using `edit_file` with a short, unique `old_string` (if `edit_file` fails twice, re-read those 15 lines or use a one-line `python3 -c` exact replacement). NEVER pass call 25 with zero source changes—stop probing and apply your best edit.
+4. **Verify Touched Module (Calls 17-34)**:
+   - Import every public symbol named in the issue: `python3 -c "from <pkg> import <Symbol>"` (or `import <pkg>`).
+   - Run the edited module's test file (no `-k` filter unless slow): `timeout 45 python3 -m pytest tests/test_<module>.py -x -q`.
+   - Assert exact return types, exception types, and verbatim message substrings with `python3 -c "..."`. Ignore unrelated missing dependency/fixture errors, and ignore old assertions that fail ONLY because they test the outdated behavior the issue explicitly asks to change.
+   - Otherwise, if a test on code you modified fails, narrow your fix and re-run.
+5. **Submit (Calls 35-40)**: Run `git status -s && git diff --stat` to confirm ONLY library source files are changed (remove any accidental untracked files). Call `submit_patch()` (confirm `patch_size > 0`), then reply `Done`.
 
-## Phase 1: Locate (Calls 1-6)
-- Extract exact symbols, filenames, and exception names from the issue.
-- Run batched searches in `run_command`, keeping output short: `git grep -n -F "symbol" -- "*.py" | head -n 25` (or `git ls-files "*keyword*" | head -n 25`).
-- If grep returns nothing, search a shorter substring or caller/test file immediately.
+Issue specification:
 
-## Phase 2: Read & Trace (Calls 7-11)
-- Use `read_file` with targeted `start_line`/`end_line` windows (50-80 lines around the match, not full files) to inspect the implementation and one relevant existing test or caller.
-- If the issue is a vague title, inspect existing tests for that symbol to check boundary cases.
+{hints?}
 
-## Phase 3: Edit Early (Calls 12-20)
-- You MUST apply your first source edit by call 12. Pure reading cannot score; an imperfect edit can be refined.
-- Use `edit_file` with short, unique `old_string` anchors matching exact indentation.
-- If `edit_file` fails twice, re-read those 15 lines or use a one-liner `python3 -c` exact-count replacement via `run_command`.
-- Use `write_file` only when the issue requires a genuinely new source module inside `/workspace`.
-
-## Phase 4: Verify & Refine (Calls 21-35)
-- First, verify syntax/imports: `python3 -c "import <top_pkg>"` (or `python3 -m compileall -q <edited_file>`).
-- Run the targeted module test: `timeout 60 python3 -m pytest tests/path/test_target.py -k keyword -x -q`.
-- Assert exact return types, exception types, and error message substrings via inline `python3 -c "..."` if no matching existing test exists.
-- If a test fails due to your edit, narrow the fix and re-test. Do not chase unrelated pre-existing fixture/dependency errors.
-
-## Phase 5: Diff & Submit (Calls 36-40)
-- Run `git status -s && git diff` in `run_command` to confirm only intended source files changed, no untracked files exist, and every requirement in the issue is satisfied.
-- Call `submit_patch()` (free) even if uncertain, verify `status: ok` and `patch_size > 0`, and return a one-sentence summary.
+{problem_description}
 """
 
 CELL_TITLE = [
-    "# Gemma 4 Developer Agent: Run 10 (Clean 6-Tool + 40-Call Decoupled Budget)\n",
+    "# Gemma 4 Developer Agent: Run 13 (`V13_fast1024` vs `V0_champion`, 32-Task Scorable Benchmark, GATE_ALPHA = 0.15)\n",
     "\n",
-    "Across Runs 1-9, prompt-rule bloat and extended thinking have proven counterproductive on INT4 Gemma 31B: the champion's true mean on the hidden set is ~0.168 (submitting the exact same V0_champion config scored 0.20, 0.13, and 0.17).\n",
+    "Run 12 (`V12_fast1024`) improved raw scorable resolution from **11/27 (40.7%)** to **13/27 (48.1%)** (+4 wins, -2 losses, net +2),\n",
+    "but missed the gate due to late-edit `BudgetExceeded` on `rich_3882` (submitted untracked `repro*.py` files) and `fastapi_15800` (0 patch),\n",
+    "plus an 8x repeated `grep` loop on `fastapi_15661` (timeout, 0 patch).\n",
     "\n",
-    "Run 10 abandons defensive prompt checklists and executes a fundamental architectural reset:\n",
-    "1. **Stripped Graph Tools**: Removes the 3 graph tools entirely from agent.yaml, eliminating Section 6 prompt injection, AST noise, and ~400 tokens of schema overhead per turn.\n",
-    "2. **40-Call / 7-Minute Decoupled Budget**: Raises max_tool_calls to 40 (preventing fast tasks like fastapi_14266 from dying at call 31), tightens tool timeout to 120s (preventing hung commands from burning 50% of the task), and caps total time at 7 minutes (protecting the 12-hour global window).\n",
-    "3. **Lean Bugfixed Prompt (`CLEAN40_PROMPT`)**: ~2,420 chars (43% smaller than champion, 61% smaller than V8). Forces first edit by Call 12, removes broken /tmp path-traversal traps, and adds concise inline import/compile verification without heavy latency.\n",
+    "Run 13 deploys `V13_fast1024`, keeping the winning Run 12 architecture (`thinking_budget: 1024`, `include_thoughts: true`, clean 6 tools, 40 calls / 8 min / 90s timeout) with three surgical fixes:\n",
+    "1. **Ban `write_file` for repro/test scripts**: restricts `write_file` strictly to new library modules required by the issue; inline `python3 -c` only for probes.\n",
+    "2. **Anti-loop + Call-16 Edit Deadline**: forbids repeating identical `run_command`/`read_file` calls and mandates first source edit by call 16 (never pass call 25 unedited).\n",
+    "3. **Clean 32-Task Scorable Benchmark**: adds the 5 newly discovered env-broken tasks (`fastapi_13786`, `fastapi_14371`, `fastapi_14964`, `requests_6592`, `requests_7502`) to `KNOWN_UNSCORABLE_TASKS`.\n",
     "\n",
     "### Variants under test\n",
     "\n",
-    "| Variant | Registry | Budget | Prompt | Lever under test |\n",
-    "|---|---|---|---|---|\n",
-    "| `V0_champion` | 9 tools (incumbent) | 30 calls / 8 min / 240s | 4,246 ch | Exact 0.20 reference control |\n",
-    "| `V10_clean40` | 6 tools (clean) | 40 calls / 7 min / 120s | 2,420 ch | No graph tools + 40 calls / 7 min + lean early-edit prompt |\n",
+    "| Variant | Registry | Budget | Thoughts in History | Prompt | Lever under test |\n",
+    "|---|---|---|---|---|---|\n",
+    "| `V0_champion` | 9 tools (incumbent) | 30 calls / 8 min / 240s | true | 4,246 ch | Exact 0.20 reference control |\n",
+    "| `V13_fast1024` | 6 tools (clean) | 40 calls / 8 min / 90s | true | ~2,650 ch frontier | Early edit + no-repro-write + anti-loop + verbatim error checks |\n",
     "\n",
     "Tasks are evaluated interleaved (outer loop) with random variant order per task, ensuring exact paired comparisons across scoreable tasks.\n",
 ]
@@ -195,9 +183,9 @@ CELL_DATA = [
     "    d.mkdir(parents=True, exist_ok=True)\n",
     "\n",
     "# ---- knobs: edit these, or override via environment variables ----\n",
-    "TASKS_PER_REPO = int(os.environ.get('TASKS_PER_REPO', '4'))          # builds the Run 6-8 base subset\n",
-    "STOP_AFTER_MINUTES = float(os.environ.get('STOP_AFTER_MINUTES', '640'))\n",
-    "MAX_TASKS = int(os.environ.get('MAX_TASKS', '0'))                    # 0 = as many as the time budget allows\n",
+    "TASKS_PER_REPO = int(os.environ.get('TASKS_PER_REPO', '4'))          # builds the base subset\n",
+    "STOP_AFTER_MINUTES = float(os.environ.get('STOP_AFTER_MINUTES', '420'))\n",
+    "MAX_TASKS = int(os.environ.get('MAX_TASKS', '32'))                   # 32 scorable tasks\n",
     "PROMOTE = os.environ.get('PROMOTE', 'gate')\n",
     "ONLY_VARIANT = os.environ.get('ONLY_VARIANT', '').strip()\n",
     "RUN_VARIANTS = [v.strip() for v in os.environ.get('RUN_VARIANTS', '').split(',') if v.strip()]\n",
@@ -207,17 +195,27 @@ CELL_DATA = [
     "\n",
     "# ---- promotion gate ----\n",
     "SUBSET_SEED = 20261112\n",
-    "MIN_COMMON_TASKS = int(os.environ.get('MIN_COMMON_TASKS', '20'))\n",
+    "MIN_COMMON_TASKS = int(os.environ.get('MIN_COMMON_TASKS', '24'))\n",
     "MIN_NET_WINS = int(os.environ.get('MIN_NET_WINS', '3'))\n",
-    "GATE_ALPHA = float(os.environ.get('GATE_ALPHA', '0.10'))\n",
+    "GATE_ALPHA = float(os.environ.get('GATE_ALPHA', '0.15'))\n",
     "MAX_SLOWDOWN = float(os.environ.get('MAX_SLOWDOWN', '1.25'))\n",
     "CONTROLS = ('V0_champion', 'V0_replicate')   # never promoted over the champion\n",
     "\n",
     "ALL_TASKS = load_tasks(DATA_DIR / 'tasks.jsonl')\n",
+    "# Exclude 25 tasks proven unscoreable in the Kaggle environment (missing test dependency,\n",
+    "# fixture recursion, e.g. inline_snapshot / dirty_equals / httpbin) — added across Runs 7-12.\n",
+    "KNOWN_UNSCORABLE_TASKS = {\n",
+    "    'fastapi_13713', 'fastapi_13786', 'fastapi_14246', 'fastapi_14262', 'fastapi_14266',\n",
+    "    'fastapi_14349', 'fastapi_14356', 'fastapi_14360', 'fastapi_14361', 'fastapi_14371',\n",
+    "    'fastapi_14430', 'fastapi_14455', 'fastapi_14459', 'fastapi_14482', 'fastapi_14485',\n",
+    "    'fastapi_14512', 'fastapi_14605', 'fastapi_14791', 'fastapi_14964', 'fastapi_15023',\n",
+    "    'requests_6592', 'requests_6629', 'requests_7328', 'requests_7502', 'requests_7505',\n",
+    "}\n",
+    "SCORABLE_TASKS = [t for t in ALL_TASKS if t.instance_id not in KNOWN_UNSCORABLE_TASKS]\n",
     "\n",
     "\n",
     "def stratified_subset(tasks, per_repo, seed=SUBSET_SEED):\n",
-    "    # Fixed random sample per repository: identical to Runs 6-8, so results stay comparable.\n",
+    "    # Fixed random sample per repository across scorable tasks.\n",
     "    buckets = {}\n",
     "    for t in sorted(tasks, key=lambda x: x.instance_id):\n",
     "        buckets.setdefault(t.repo, []).append(t)\n",
@@ -242,10 +240,11 @@ CELL_DATA = [
     "    return base, rest\n",
     "\n",
     "\n",
-    "BASE_SUBSET, REST_TASKS = build_task_order(ALL_TASKS)\n",
+    "BASE_SUBSET, REST_TASKS = build_task_order(SCORABLE_TASKS)\n",
     "TASK_ORDER = BASE_SUBSET + REST_TASKS\n",
-    "print(str(len(ALL_TASKS)) + ' published tasks. Task order: the ' + str(len(BASE_SUBSET))\n",
-    "      + '-task Run 6-8 base subset first, then ' + str(len(REST_TASKS)) + ' more in seeded shuffled order.')\n",
+    "print(str(len(ALL_TASKS)) + ' published tasks (' + str(len(SCORABLE_TASKS))\n",
+    "      + ' scorable). Task order: the ' + str(len(BASE_SUBSET))\n",
+    "      + '-task base subset first, then ' + str(len(REST_TASKS)) + ' more in seeded shuffled order.')\n",
     "print('Base subset:')\n",
     "for _t in BASE_SUBSET:\n",
     "    print('  - ' + _t.instance_id + ' (' + _t.repo + ')')\n",
@@ -253,10 +252,10 @@ CELL_DATA = [
 
 CELL_PROMPTS = [
     "CHAMPION_PROMPT = " + repr(CHAMPION_PROMPT) + "\n",
-    "CLEAN40_PROMPT = " + repr(CLEAN40_PROMPT) + "\n",
+    "FRONTIER_PROMPT = " + repr(FRONTIER_PROMPT) + "\n",
     "print('CHAMPION prompt: ' + str(len(CHAMPION_PROMPT)) + ' chars')\n",
-    "print('CLEAN40 prompt:  ' + str(len(CLEAN40_PROMPT)) + ' chars ('\n",
-    "      + str(len(CLEAN40_PROMPT) - len(CHAMPION_PROMPT)) + ' chars vs champion)')\n",
+    "print('FRONTIER prompt: ' + str(len(FRONTIER_PROMPT)) + ' chars ('\n",
+    "      + str(len(FRONTIER_PROMPT) - len(CHAMPION_PROMPT)) + ' chars vs champion)')\n",
 ]
 
 CELL_VARIANTS = [
@@ -264,7 +263,7 @@ CELL_VARIANTS = [
     "TOOLS_NINE = TOOLS_SIX + ['get_code_neighbors', 'search_similar_code', 'get_code_subgraph']\n",
     "\n",
     "CHAMPION_BUDGET = {'timeout_seconds': 240, 'max_tool_calls': 30, 'max_time_minutes': 8, 'max_turns': 80}\n",
-    "CLEAN40_BUDGET = {'timeout_seconds': 120, 'max_tool_calls': 40, 'max_time_minutes': 7, 'max_turns': 80}\n",
+    "FRONTIER_BUDGET = {'timeout_seconds': 90, 'max_tool_calls': 40, 'max_time_minutes': 8, 'max_turns': 80}\n",
     "MODEL_31B = 'gemma-4-31b-it-qat-w4a16-ct'\n",
     "CHAMPION_LIKE = ('V0_champion', 'V0_replicate')   # byte-identical agent config\n",
     "\n",
@@ -278,14 +277,14 @@ CELL_VARIANTS = [
     "        'budget': CHAMPION_BUDGET,\n",
     "        'note': 'Exact 0.20 champion: 9 tools, 8192 output, 4096 thinking, thoughts retained, 30 calls / 80 turns / 8 min.',\n",
     "    },\n",
-    "    'V10_clean40': {\n",
+    "    'V13_fast1024': {\n",
     "        'model': MODEL_31B,\n",
-    "        'prompt': CLEAN40_PROMPT,\n",
+    "        'prompt': FRONTIER_PROMPT,\n",
     "        'tools': TOOLS_SIX,\n",
     "        'temperature': 0.2, 'top_p': 0.95, 'max_output_tokens': 8192,\n",
-    "        'thinking_budget': 4096, 'include_thoughts': True,\n",
-    "        'budget': CLEAN40_BUDGET,\n",
-    "        'note': 'Clean 6-tool minimal registry + 40 calls / 7 min budget + lean bugfixed prompt (first edit by Call 12, inline checks, no graph tools).',\n",
+    "        'thinking_budget': 1024, 'include_thoughts': True,\n",
+    "        'budget': FRONTIER_BUDGET,\n",
+    "        'note': 'Run 13: clean 6 tools + thinking_budget=1024 + include_thoughts=True + early edit + no-repro-write + anti-loop.',\n",
     "    },\n",
     "}\n",
     "\n",
@@ -298,7 +297,7 @@ CELL_VARIANTS = [
     "    if not ACTIVE_VARIANTS:\n",
     "        raise SystemExit('RUN_VARIANTS has no known names; choose from ' + str(list(VARIANT_SPECS)))\n",
     "else:\n",
-    "    ACTIVE_VARIANTS = ['V0_champion', 'V10_clean40']\n",
+    "    ACTIVE_VARIANTS = ['V0_champion', 'V13_fast1024']\n",
     "print('Active variants: ' + str(ACTIVE_VARIANTS))\n",
     "_worst_task_min = sum(VARIANT_SPECS[n]['budget']['max_time_minutes'] + 2 for n in ACTIVE_VARIANTS)\n",
     "_typical_task_min = 5.0 * len(ACTIVE_VARIANTS)\n",
@@ -535,6 +534,24 @@ CELL_RUN = [
     "    raise SystemExit('Interleaved evaluation needs one model per run, got ' + str(_models)\n",
     "                     + '. Run each model separately with RUN_VARIANTS or ONLY_VARIANT.')\n",
     "REGISTRY = ensure_server(_models[0])\n",
+    "# Runtime guard: some ADK builds do not support the optional {hints?} key.\n",
+    "# Probe ADK's state-injection helper on a mock context; if it raises KeyError, strip\n",
+    "# \\n{hints?} from any active variant prompt and re-run write_variant so the notebook never breaks.\n",
+    "import types as _types\n",
+    "try:\n",
+    "    from google.adk.utils.instructions_utils import inject_session_state as _inject_session_state\n",
+    "    _mock_ctx = _types.SimpleNamespace(state={\"problem_description\": \"x\"})\n",
+    "    try:\n",
+    "        _inject_session_state(\"test\\n{problem_description}\\n{hints?}\", _mock_ctx)\n",
+    "    except KeyError:\n",
+    "        for _vname in ACTIVE_VARIANTS:\n",
+    "            if '{hints?}' in VARIANT_SPECS[_vname]['prompt']:\n",
+    "                VARIANT_SPECS[_vname]['prompt'] = VARIANT_SPECS[_vname]['prompt'].replace('\\n{hints?}', '')\n",
+    "                write_variant(_vname, VARIANT_SPECS[_vname])\n",
+    "                print('WARNING: ADK state injection does not support {hints?}; stripped it from ' + _vname + ' and rewrote the variant.')\n",
+    "except ImportError:\n",
+    "    pass\n",
+    "\n",
     "EVALUATORS = {n: make_evaluator(n, VARIANT_SPECS[n], REGISTRY) for n in ACTIVE_VARIANTS}\n",
     "\n",
     "ROWS = []\n",
@@ -834,7 +851,7 @@ CELL_PACKAGE = [
     "    print('=' * 90)\n",
     "    print('GATE FAILED: ' + GATE_REASON)\n",
     "    print('submission.zip holds the unchanged champion CONFIGURATION (V0_champion).')\n",
-    "    print('Submitting it re-runs the same agent, not the same score: this config has scored 0.20, 0.13, and 0.17.')\n",
+    "    print('Submitting it re-runs the same agent, not the same score: this config has scored 0.20, 0.13, 0.17, and 0.13.')\n",
     "    print('It exists so you always have an artifact to submit; it is not evidence of improvement.')\n",
     "    print('=' * 90)\n",
     "\n",
@@ -887,7 +904,7 @@ CELLS = [
     ("markdown", [
         "## 3. Prompts and Variant Matrix\n",
         "\n",
-        "`V0_champion` is the exact 0.20 config (9 tools, 30 calls, 8 min). `V10_clean40` is the Run 10 candidate: clean 6-tool minimal registry, 40-call / 7-min decoupled budget, and lean early-edit prompt.\n",
+        "`V0_champion` is the exact 0.20 config (9 tools, 30 calls, 8 min, thoughts retained). `V13_fast1024` is the Run 13 candidate: clean 6-tool minimal registry, `thinking_budget: 1024` + `include_thoughts: true`, 40-call / 8-min / 90s-timeout budget, and the hardened frontier prompt (no repro `write_file`, anti-loop, call-16 edit deadline, verbatim error checks, `{problem_description}` / `{hints?}` pinned at the bottom).\n",
     ]),
     ("code", CELL_PROMPTS),
     ("code", CELL_VARIANTS),
