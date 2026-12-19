@@ -49,7 +49,29 @@ The required submission is a `submission.zip` with a root `agent.yaml`. The scor
 | 10 | Clean 6-Tool + 40-Call Decoupled Budget + Lean Prompt (`V10_clean40` vs `V0_champion`, 61 tasks) (sub 58527314) | `gemma-4-31b-it-qat-w4a16-ct` | **0.13** | Gate failed (champ 18/61, V10 17/61, net -1). Fallback packaged V0_champion. Scored ~8/58 on hidden set. See [RUN10_POST_MORTEM_AND_PLANNING_BRIEF.md](./RUN10_POST_MORTEM_AND_PLANNING_BRIEF.md). |
 | 11 | Frontier Architecture + `include_thoughts: false` + Curated 16-Task Benchmark (`V11_frontier` vs `V0_champion`) (Kaggle v9, COMPLETE) | `gemma-4-31b-it-qat-w4a16-ct` | not submitted (gate failed) | Gate failed by design: V0 6/16 scorable, V11 5/16, net −1, p=1.000, empty_delta +2. See "Run 11 post-mortem" below. |
 | 12 | `V12_fast1024` (`thinking_budget: 1024`, `include_thoughts: true`, 6 tools, 40 calls / 8m / 90s) vs `V0_champion` (32 tasks) | `gemma-4-31b-it-qat-w4a16-ct` | not submitted (gate failed) | V12 **13/27** scorable vs V0 **11/27** (+4 wins, −2 losses, net +2, p=0.344, empty_delta +1, slowdown 1.20x). Gate failed; fell back to `V0_champion`. See "Run 12 post-mortem". |
-| 13 | `V13_fast1024` (Run 12 + ban repro `write_file`, anti-loop, call-16 edit deadline, 32 scorable tasks) vs `V0_champion` | `gemma-4-31b-it-qat-w4a16-ct` | running on Kaggle | Pushed to `basselashraf/gemma-4-developer-agent-2`. Targets net ≥ +3, p ≤ 0.15, empty_delta ≤ 0. |
+| 13 | `V13_fast1024` (Run 12 + ban repro `write_file`, anti-loop, call-16 edit deadline, 32 scorable tasks) vs `V0_champion` | `gemma-4-31b-it-qat-w4a16-ct` | 0.15 (priv 0.13) | V13 **14/29** scorable vs V0 **13/29** (+1 win `rich_3777`, 0 losses, p=0.500, empty_delta −1, slowdown 0.94x). Sub `59168059`. |
+
+## Final Competition Results (Archived 2026-12-19)
+
+The competition has concluded. While we did not place in the medal zone on the competition leaderboard, the public Kaggle notebook **[Gemma 4 Developer Agent](https://www.kaggle.com/code/basselashraf/gemma-4-developer-agent)** earned **40+ upvotes and a Bronze Medal**, and **Submission #8 / Version 8 (Run 10, `58527314`)** achieved our **best private leaderboard score of 0.18**.
+
+| # | Submission ID | Date | Experiment | Public LB | Private LB |
+|---|---|---|---|---|---|
+| 1 | `57918661` | 2026-11-02 | Run 1: `V0_champion` | **0.20** | 0.13 |
+| 2 | `58032973` | 2026-11-05 | Run 2: PRISM-v1 | 0.17 | 0.12 |
+| 3 | `58094639` | 2026-11-07 | Run 3: PRISM-v2 | 0.15 | 0.13 |
+| 4 | `58137051` | 2026-11-08 | Run 4: APEX-Clean | 0.18 | 0.13 |
+| 5 | `58240589` | 2026-11-11 | Run 5: `V0_sample` | 0.12 | 0.13 |
+| 6 | `58343141` | 2026-11-14 | Run 8: Headroom gate (`V0_champion` fallback) | 0.13 | 0.13 |
+| 7 | `58403895` | 2026-11-15 | Run 9: 31-task eval (`V0_champion` fallback) | 0.17 | 0.12 |
+| **8** | **`58527314`** | **2026-11-18** | **Run 10 / Version 8 (`V10_clean40` vs `V0_champion`)** | **0.13** | **0.18** |
+| 9 | `59052522` | 2026-11-28 | Run 12: `V12_fast1024` vs `V0_champion` | 0.18 | 0.13 |
+| 10 | `59168059` | 2026-11-30 | Run 13: `V13_fast1024` vs `V0_champion` | 0.15 | 0.13 |
+
+### Post-Competition Cleanup
+- Updated main public Kaggle notebook (`basselashraf/gemma-4-developer-agent`) to display Version 8 (Run 10, best private score 0.18).
+- Published full competition archive to GitHub: `https://github.com/Bassel1000/Gemma-4-Developer-Agent`.
+- Deleted secondary private notebook `basselashraf/gemma-4-developer-agent-2`.
 
 ### Run 4 analysis (0.15 -> 0.18, still below 0.20)
 

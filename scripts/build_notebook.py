@@ -1,20 +1,20 @@
-"""Generate Gemma-4-Developer-Agent.ipynb for Run 13.
+"""Generate Gemma-4-Developer-Agent.ipynb for Run 14.
 
-Run 13: `V13_fast1024` (thinking_budget: 1024, include_thoughts: true, 40 tool calls / 8 min / 90s cmd
+Run 14: `V14_think2048` (thinking_budget: 2048, include_thoughts: true, 40 tool calls / 8 min / 90s cmd
 timeout) vs `V0_champion` on the 32-task scorable benchmark (GATE_ALPHA = 0.15).
 
-Run 13 builds on Run 12 (`V12_fast1024`: 13/27 vs 11/27, +4 wins / -2 losses, net +2, blocked by
-empty_delta +1 and net +2 < +3) with three surgical fixes for the observed Run 12 regressions:
-1. Eliminate `write_file` repro-script abuse (`rich_3882` submitted only `repro.py` + `repro_markup.py`
-   after hitting 40 calls; `rich_3521` wasted 4 calls on `repro*.py`): ban `write_file` for repro/test
-   scripts, restricting it strictly to new library source modules required by the issue.
-2. Eliminate late-edit budget exhaustion & search loops (`fastapi_15800` hit 40 calls before its
-   first edit; `fastapi_15661` repeated the exact same `grep` 8 times and timed out): forbid repeating
-   identical `run_command`/`read_file` calls and mandate first source edit by call 16 (never pass
-   call 25 with zero source changes).
-3. Clean unscoreable set: add the 5 newly discovered env-broken tasks (`fastapi_13786`, `fastapi_14371`,
-   `fastapi_14964`, `requests_6592`, `requests_7502`) to `KNOWN_UNSCORABLE_TASKS` so all 32 tasks
-   are scorable.
+Run 14 builds on Run 13 (`V13_fast1024`: 14/29 vs 13/29, +1 win / 0 losses, empty_delta -1, slowdown 0.94x,
+blocked by net +1 < +3 and p=0.500 > 0.15) with four targeted fixes for Run 13's remaining failures:
+1. Increase `thinking_budget` from 1024 to 2048 (`include_thoughts: true`): Run 13 was 0.94x champion
+   time with plenty of latency headroom; 2048 thinking tokens prevents multi-edit flailing and late
+   edit planning (`fastapi_15785`, `rich_3521`, `rich_3296`, `fastapi_13920`).
+2. Mandatory post-edit `compileall` + `pytest` gate: catches collection/import errors (`exit=2` on
+   `fastapi_14186`, `httpx_3672`) and logic bugs (`rich_3296`, `rich_3130`, `fastapi_15763`) before
+   calling `submit_patch()`.
+3. Harder call-16/call-20 edit deadline + immediate `FileEditError` recovery (`read_file` 20 lines or
+   `python3 -c` exact replacement, never stall probing until timeout like `rich_3521` / `rich_3944`).
+4. Clean unscoreable set: add the 3 newly discovered `inline_snapshot` tasks (`fastapi_14099`,
+   `fastapi_14297`, `fastapi_15745`) to `KNOWN_UNSCORABLE_TASKS`.
 """
 
 import json
@@ -36,13 +36,13 @@ FRONTIER_PROMPT = """You are an autonomous software engineer. Make the smallest 
 # WORKFLOW
 1. **Locate (Calls 1-6)**: Run batched searches in `run_command`: `git grep -n -F "symbol" -- "*.py" | head -n 25` (or `git ls-files "*kw*" | head -n 25`). Check callers and test files if empty.
 2. **Read (Calls 7-11)**: Use `read_file` with 50-80 line windows (`start_line`/`end_line`) around the match and inspect one relevant existing test file to confirm conventions and edge cases.
-3. **Edit Early (Calls 12-16)**: Apply your first source edit by call 16 using `edit_file` with a short, unique `old_string` (if `edit_file` fails twice, re-read those 15 lines or use a one-line `python3 -c` exact replacement). NEVER pass call 25 with zero source changes—stop probing and apply your best edit.
+3. **Edit Early (Calls 12-16)**: Apply your first source edit by call 16 using `edit_file` with a short, unique `old_string`. If `edit_file` fails once with `FileEditError`, do NOT keep probing—immediately `read_file` the 20 lines around the target or apply the exact replacement with `python3 -c`. NEVER pass call 20 with zero source changes—stop probing and apply your best minimal edit immediately.
 4. **Verify Touched Module (Calls 17-34)**:
-   - Import every public symbol named in the issue: `python3 -c "from <pkg> import <Symbol>"` (or `import <pkg>`).
-   - Run the edited module's test file (no `-k` filter unless slow): `timeout 45 python3 -m pytest tests/test_<module>.py -x -q`.
+   - After EVERY edit, run `python3 -m compileall -q <pkg>` and import the top-level package + every public symbol named in the issue: `python3 -c "import <pkg>; from <pkg> import <Symbol>"`.
+   - Run the edited module's actual pytest file (never skip pytest for `python3 -c` alone): `timeout 45 python3 -m pytest tests/test_<module>.py -x -q`.
    - Assert exact return types, exception types, and verbatim message substrings with `python3 -c "..."`. Ignore unrelated missing dependency/fixture errors, and ignore old assertions that fail ONLY because they test the outdated behavior the issue explicitly asks to change.
-   - Otherwise, if a test on code you modified fails, narrow your fix and re-run.
-5. **Submit (Calls 35-40)**: Run `git status -s && git diff --stat` to confirm ONLY library source files are changed (remove any accidental untracked files). Call `submit_patch()` (confirm `patch_size > 0`), then reply `Done`.
+   - Otherwise, if a test on code you modified fails, narrow your fix and re-run pytest.
+5. **Submit (Calls 35-40)**: Run `git status -s && git diff --stat` to confirm ONLY library source files are changed (revert any accidental test/config edits and remove untracked files). Call `submit_patch()` (confirm `patch_size > 0`), then reply `Done`.
 
 Issue specification:
 
@@ -52,23 +52,25 @@ Issue specification:
 """
 
 CELL_TITLE = [
-    "# Gemma 4 Developer Agent: Run 13 (`V13_fast1024` vs `V0_champion`, 32-Task Scorable Benchmark, GATE_ALPHA = 0.15)\n",
+    "# Gemma 4 Developer Agent: Run 14 (`V14_think2048` vs `V0_champion`, 32-Task Scorable Benchmark, GATE_ALPHA = 0.15)\n",
     "\n",
-    "Run 12 (`V12_fast1024`) improved raw scorable resolution from **11/27 (40.7%)** to **13/27 (48.1%)** (+4 wins, -2 losses, net +2),\n",
-    "but missed the gate due to late-edit `BudgetExceeded` on `rich_3882` (submitted untracked `repro*.py` files) and `fastapi_15800` (0 patch),\n",
-    "plus an 8x repeated `grep` loop on `fastapi_15661` (timeout, 0 patch).\n",
+    "Run 13 (`V13_fast1024`) improved raw scorable resolution from **13/29 (44.8%)** to **14/29 (48.3%)** (+1 win, 0 losses, empty_delta -1, 0.94x time),\n",
+    "with zero regressions and zero `write_file` repro-script abuse, but missed the gate (`net +1 < +3`, `p=0.500 > 0.15`) due to:\n",
+    "- Late-edit / timeout empty patches (`fastapi_15785`, `rich_3521`, `rich_3944`, `requests_7427`)\n",
+    "- Skipped `pytest` / `compileall` verification after final edits (`fastapi_14186`, `httpx_3672`, `rich_3296`, `rich_3130`, `fastapi_15763`)\n",
     "\n",
-    "Run 13 deploys `V13_fast1024`, keeping the winning Run 12 architecture (`thinking_budget: 1024`, `include_thoughts: true`, clean 6 tools, 40 calls / 8 min / 90s timeout) with three surgical fixes:\n",
-    "1. **Ban `write_file` for repro/test scripts**: restricts `write_file` strictly to new library modules required by the issue; inline `python3 -c` only for probes.\n",
-    "2. **Anti-loop + Call-16 Edit Deadline**: forbids repeating identical `run_command`/`read_file` calls and mandates first source edit by call 16 (never pass call 25 unedited).\n",
-    "3. **Clean 32-Task Scorable Benchmark**: adds the 5 newly discovered env-broken tasks (`fastapi_13786`, `fastapi_14371`, `fastapi_14964`, `requests_6592`, `requests_7502`) to `KNOWN_UNSCORABLE_TASKS`.\n",
+    "Run 14 deploys `V14_think2048`, keeping Run 13's clean 6-tool registry and 40-call / 8-min / 90s-timeout budget with four targeted fixes:\n",
+    "1. **`thinking_budget: 2048` (`include_thoughts: true`)**: uses Run 13's 0.94x latency headroom to cut multi-edit flailing and improve first-pass edit quality.\n",
+    "2. **Mandatory post-edit `compileall` + `pytest` gate**: prevents `exit=2` import/collection errors and catches logic bugs before `submit_patch()`.\n",
+    "3. **Harder call-16/call-20 edit deadline + immediate `FileEditError` recovery**: eliminates late-edit timeouts.\n",
+    "4. **Clean 32-Task Scorable Benchmark**: adds the 3 newly discovered `inline_snapshot` tasks (`fastapi_14099`, `fastapi_14297`, `fastapi_15745`) to `KNOWN_UNSCORABLE_TASKS`.\n",
     "\n",
     "### Variants under test\n",
     "\n",
     "| Variant | Registry | Budget | Thoughts in History | Prompt | Lever under test |\n",
     "|---|---|---|---|---|---|\n",
     "| `V0_champion` | 9 tools (incumbent) | 30 calls / 8 min / 240s | true | 4,246 ch | Exact 0.20 reference control |\n",
-    "| `V13_fast1024` | 6 tools (clean) | 40 calls / 8 min / 90s | true | ~2,650 ch frontier | Early edit + no-repro-write + anti-loop + verbatim error checks |\n",
+    "| `V14_think2048` | 6 tools (clean) | 40 calls / 8 min / 90s | true | ~2,900 ch frontier | `thinking_budget: 2048` + mandatory post-edit pytest/compileall + call-20 hard deadline |\n",
     "\n",
     "Tasks are evaluated interleaved (outer loop) with random variant order per task, ensuring exact paired comparisons across scoreable tasks.\n",
 ]
@@ -202,13 +204,14 @@ CELL_DATA = [
     "CONTROLS = ('V0_champion', 'V0_replicate')   # never promoted over the champion\n",
     "\n",
     "ALL_TASKS = load_tasks(DATA_DIR / 'tasks.jsonl')\n",
-    "# Exclude 25 tasks proven unscoreable in the Kaggle environment (missing test dependency,\n",
-    "# fixture recursion, e.g. inline_snapshot / dirty_equals / httpbin) — added across Runs 7-12.\n",
+    "# Exclude 28 tasks proven unscoreable in the Kaggle environment (missing test dependency,\n",
+    "# fixture recursion, e.g. inline_snapshot / dirty_equals / httpbin) — added across Runs 7-13.\n",
     "KNOWN_UNSCORABLE_TASKS = {\n",
-    "    'fastapi_13713', 'fastapi_13786', 'fastapi_14246', 'fastapi_14262', 'fastapi_14266',\n",
-    "    'fastapi_14349', 'fastapi_14356', 'fastapi_14360', 'fastapi_14361', 'fastapi_14371',\n",
-    "    'fastapi_14430', 'fastapi_14455', 'fastapi_14459', 'fastapi_14482', 'fastapi_14485',\n",
-    "    'fastapi_14512', 'fastapi_14605', 'fastapi_14791', 'fastapi_14964', 'fastapi_15023',\n",
+    "    'fastapi_13713', 'fastapi_13786', 'fastapi_14099', 'fastapi_14246', 'fastapi_14262',\n",
+    "    'fastapi_14266', 'fastapi_14297', 'fastapi_14349', 'fastapi_14356', 'fastapi_14360',\n",
+    "    'fastapi_14361', 'fastapi_14371', 'fastapi_14430', 'fastapi_14455', 'fastapi_14459',\n",
+    "    'fastapi_14482', 'fastapi_14485', 'fastapi_14512', 'fastapi_14605', 'fastapi_14791',\n",
+    "    'fastapi_14964', 'fastapi_15023', 'fastapi_15745',\n",
     "    'requests_6592', 'requests_6629', 'requests_7328', 'requests_7502', 'requests_7505',\n",
     "}\n",
     "SCORABLE_TASKS = [t for t in ALL_TASKS if t.instance_id not in KNOWN_UNSCORABLE_TASKS]\n",
@@ -277,14 +280,14 @@ CELL_VARIANTS = [
     "        'budget': CHAMPION_BUDGET,\n",
     "        'note': 'Exact 0.20 champion: 9 tools, 8192 output, 4096 thinking, thoughts retained, 30 calls / 80 turns / 8 min.',\n",
     "    },\n",
-    "    'V13_fast1024': {\n",
+    "    'V14_think2048': {\n",
     "        'model': MODEL_31B,\n",
     "        'prompt': FRONTIER_PROMPT,\n",
     "        'tools': TOOLS_SIX,\n",
     "        'temperature': 0.2, 'top_p': 0.95, 'max_output_tokens': 8192,\n",
-    "        'thinking_budget': 1024, 'include_thoughts': True,\n",
+    "        'thinking_budget': 2048, 'include_thoughts': True,\n",
     "        'budget': FRONTIER_BUDGET,\n",
-    "        'note': 'Run 13: clean 6 tools + thinking_budget=1024 + include_thoughts=True + early edit + no-repro-write + anti-loop.',\n",
+    "        'note': 'Run 14: clean 6 tools + thinking_budget=2048 + include_thoughts=True + mandatory post-edit pytest/compileall + call-20 hard deadline.',\n",
     "    },\n",
     "}\n",
     "\n",
@@ -297,7 +300,7 @@ CELL_VARIANTS = [
     "    if not ACTIVE_VARIANTS:\n",
     "        raise SystemExit('RUN_VARIANTS has no known names; choose from ' + str(list(VARIANT_SPECS)))\n",
     "else:\n",
-    "    ACTIVE_VARIANTS = ['V0_champion', 'V13_fast1024']\n",
+    "    ACTIVE_VARIANTS = ['V0_champion', 'V14_think2048']\n",
     "print('Active variants: ' + str(ACTIVE_VARIANTS))\n",
     "_worst_task_min = sum(VARIANT_SPECS[n]['budget']['max_time_minutes'] + 2 for n in ACTIVE_VARIANTS)\n",
     "_typical_task_min = 5.0 * len(ACTIVE_VARIANTS)\n",
@@ -904,7 +907,7 @@ CELLS = [
     ("markdown", [
         "## 3. Prompts and Variant Matrix\n",
         "\n",
-        "`V0_champion` is the exact 0.20 config (9 tools, 30 calls, 8 min, thoughts retained). `V13_fast1024` is the Run 13 candidate: clean 6-tool minimal registry, `thinking_budget: 1024` + `include_thoughts: true`, 40-call / 8-min / 90s-timeout budget, and the hardened frontier prompt (no repro `write_file`, anti-loop, call-16 edit deadline, verbatim error checks, `{problem_description}` / `{hints?}` pinned at the bottom).\n",
+        "`V0_champion` is the exact 0.20 config (9 tools, 30 calls, 8 min, thoughts retained). `V14_think2048` is the Run 14 candidate: clean 6-tool minimal registry, `thinking_budget: 2048` + `include_thoughts: true`, 40-call / 8-min / 90s-timeout budget, and the hardened frontier prompt (mandatory post-edit `compileall` + `pytest`, call-20 hard edit deadline, no repro `write_file`, anti-loop, `{problem_description}` / `{hints?}` pinned at the bottom).\n",
     ]),
     ("code", CELL_PROMPTS),
     ("code", CELL_VARIANTS),

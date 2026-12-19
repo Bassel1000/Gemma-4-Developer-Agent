@@ -1,10 +1,10 @@
-"""Offline gate simulation for the Run 13 notebook.
+"""Offline gate simulation for the Run 14 notebook.
 
 Executes the real generated cells (prompts, variants, analyze, diagnose,
 package) from Gemma-4-Developer-Agent.ipynb against synthetic and recorded
 results matrices, verifying:
 1. All code cells compile cleanly.
-2. The paired sign-test and net-win gate qualifies a winning candidate (V13_fast1024).
+2. The paired sign-test and net-win gate qualifies a winning candidate (V14_think2048).
 3. The gate fails and falls back to V0_champion when a candidate does not gain.
 4. submission.zip is always produced and satisfies the official submission contract.
 5. Unscoreable environment tasks are correctly filtered.
@@ -132,10 +132,10 @@ def build_test_df():
             "duration_s": 240.0, "error": "", "test_output": env_text
         })
 
-        # Candidate V13_fast1024 resolves champion's 8 + 4 extra (tasks 11..14) -> 12 tasks (4 wins, 0 losses)
+        # Candidate V14_think2048 resolves champion's 8 + 4 extra (tasks 11..14) -> 12 tasks (4 wins, 0 losses)
         k_res = 0 if (is_env1 or is_env2) else (1 if 3 <= i <= 14 else 0)
         tasks.append({
-            "variant": "V13_fast1024", "instance_id": tid, "repo": repo,
+            "variant": "V14_think2048", "instance_id": tid, "repo": repo,
             "resolved": k_res, "test_exit_code": 0 if k_res else 1,
             "patch_chars": 400 if k_res else 0, "tool_calls": 25,
             "duration_s": 220.0, "error": "", "test_output": env_text
@@ -153,7 +153,7 @@ def main():
     ns1, log1, zip1, shown1 = run_scenario("pass_promo", base_df, code, out_root / "pass_promo")
     ok &= check("all code cells compile", True)
     ok &= check("GATE_PASSED is True on clear win", ns1["GATE_PASSED"] is True)
-    ok &= check("promoted variant is V13_fast1024", ns1["PROMOTE_TARGET"] == "V13_fast1024")
+    ok &= check("promoted variant is V14_think2048", ns1["PROMOTE_TARGET"] == "V14_think2048")
     ok &= check("submission.zip written", zip1.is_file())
     if zip1.is_file():
         with zipfile.ZipFile(zip1) as zf:
@@ -165,7 +165,7 @@ def main():
     # --- Scenario 2: Candidate gains nothing (no_gain) ---
     no_gain_df = base_df.copy()
     # Flip candidate's wins to losses/ties
-    mask = (no_gain_df["variant"] == "V13_fast1024") & (no_gain_df["instance_id"].isin(["task_11", "task_12", "task_13", "task_14"]))
+    mask = (no_gain_df["variant"] == "V14_think2048") & (no_gain_df["instance_id"].isin(["task_11", "task_12", "task_13", "task_14"]))
     no_gain_df.loc[mask, "resolved"] = 0
     ns2, log2, zip2, shown2 = run_scenario("no_gain", no_gain_df, code, out_root / "no_gain")
     ok &= check("GATE_PASSED is False when candidate does not beat champion", ns2["GATE_PASSED"] is False)
@@ -180,7 +180,7 @@ def main():
     # --- Scenario 3: Single-variant env error must NOT exclude task ---
     single_env_df = base_df.copy()
     # Add an env error only to candidate on task_05 (which champion solved)
-    idx = single_env_df[(single_env_df.instance_id == "task_05") & (single_env_df.variant == "V13_fast1024")].index[0]
+    idx = single_env_df[(single_env_df.instance_id == "task_05") & (single_env_df.variant == "V14_think2048")].index[0]
     single_env_df.loc[idx, "test_output"] = "ModuleNotFoundError: No module named 'fake_module'"
     ns3, log3, zip3, shown3 = run_scenario("single_variant_env", single_env_df, code, out_root / "single_env")
     env_by_task = ns3.get("_env_by_task", {})
